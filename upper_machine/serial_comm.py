@@ -26,11 +26,19 @@ MSG_MODE_CMD = 0x04       # 检测模式指令（下位机->上位机）
 MSG_GRIPPER_COUNT = 0x05  # 抓取与放置统计指令（下位机->上位机）
 MSG_QR_RESET = 0x06       # 刷新/重新识别二维码指令（下位机->上位机）
 MSG_TASK_RX = 0x07        # 下位机上报二维码识别信息（下位机->上位机）
+MSG_QR_CAM_MODE_CMD = 0x08  # QR摄像头工作模式指令（下位机->上位机: 0=QR识别, 1=黑色障碍物识别）
+MSG_OBSTACLE_ZONE = 0x09    # 黑色障碍物地图分区上报（上位机->下位机: 0~15）
 
 MAX_TASK_RX_PER_BOOT = 5  # 单次重启最多接受下位机二维码信息次数
 
 MODE_BLOCK = 0            # 识别物料
 MODE_RING = 1             # 识别色环
+
+QR_CAM_MODE_QR = 0        # QR摄像头：二维码识别模式
+QR_CAM_MODE_OBSTACLE = 1  # QR摄像头：黑色障碍物识别模式
+
+OBSTACLE_ZONE_MIN = 0
+OBSTACLE_ZONE_MAX = 15
 
 # MSG_GRIPPER_COUNT action codes
 GRIPPER_PICK_INC = 0x01   # 抓取成功 +1
@@ -44,6 +52,7 @@ GRIPPER_SET = 0x10        # 直接同步计数 [0x05, 0x10, pick, place]
 @dataclass
 class SerialRxEvents:
     new_mode: int | None = None
+    new_qr_cam_mode: int | None = None
     pick_delta: int = 0
     place_delta: int = 0
     set_pick: int | None = None
@@ -168,6 +177,22 @@ class SerialSender:
         except Exception as e:
             print(f"Send ring error: {e}", file=sys.stderr)
 
+    def send_obstacle_zone(self, zone_id: int) -> None:
+        """Send black obstacle map zone ID (0..15) to lower board."""
+        zone = int(zone_id)
+        if not (OBSTACLE_ZONE_MIN <= zone <= OBSTACLE_ZONE_MAX):
+            raise ValueError(
+                f"Obstacle zone_id must be in [{OBSTACLE_ZONE_MIN}, {OBSTACLE_ZONE_MAX}], got {zone_id}"
+            )
+        if not self.link:
+            return
+        payload = struct.pack("<BB", MSG_OBSTACLE_ZONE, zone)
+        try:
+            self.link.send(payload, dst=0x02, src=0x01)
+            print(f"[TX] ObstacleZone: {zone}")
+        except Exception as e:
+            print(f"Send obstacle zone error: {e}", file=sys.stderr)
+
     def poll_events(self) -> SerialRxEvents:
         """Non-blocking read of all incoming lower-board commands (mode switch and gripper stats).
 
@@ -214,6 +239,11 @@ class SerialSender:
                     raw_text = payload[1:].split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
                     if raw_text:
                         events.task_codes.append(raw_text)
+
+                elif msg_id == MSG_QR_CAM_MODE_CMD and len(payload) >= 2:
+                    qr_mode = payload[1]
+                    if qr_mode in (QR_CAM_MODE_QR, QR_CAM_MODE_OBSTACLE):
+                        events.new_qr_cam_mode = qr_mode
 
             except Empty:
                 break

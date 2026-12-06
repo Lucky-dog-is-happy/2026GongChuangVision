@@ -40,11 +40,20 @@ from .config import TaskCode
 from .detection import detect_blocks, detect_rings
 from .digit import DigitClassifier
 from .display import draw_blocks, draw_rings, draw_status, draw_task_code
+from .obstacle import (
+    ObstacleDetectorConfig,
+    ObstacleInfo,
+    build_perspective_homography,
+    detect_black_obstacles,
+    draw_obstacles,
+)
 from .qr_code import init_qr_detector, parse_task_code
 from .serial_comm import (
     MAX_TASK_RX_PER_BOOT,
     MODE_BLOCK,
     MODE_RING,
+    QR_CAM_MODE_OBSTACLE,
+    QR_CAM_MODE_QR,
     SerialSender,
     TaskRxLimiter,
 )
@@ -88,6 +97,7 @@ def _yaml_defaults(cfg: dict) -> dict:
         "qr_send_interval": ser.get("qr_send_interval"),
         "qr_send_duration": ser.get("qr_send_duration"),
         "mode": mode_sec.get("initial_mode"),
+        "qr_cam_mode": mode_sec.get("initial_qr_cam_mode"),
         "no_display": disp.get("no_display"),
         "no_fullscreen": disp.get("no_fullscreen"),
         "block_min_radius": blk.get("min_radius"),
@@ -141,6 +151,8 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
     # Initial mode
     parser.add_argument("--mode", choices=["block", "ring"], default="block",
                         help="Initial detection mode (lower board overrides via serial)")
+    parser.add_argument("--qr-cam-mode", choices=["qr", "obstacle"], default="qr",
+                        help="Initial qr-camera mode: qr (0) or obstacle (1) (lower board overrides via 0x08)")
 
     # Block detection params
     parser.add_argument("--block-min-radius", type=int, default=20)
@@ -261,11 +273,13 @@ def main(argv: list[str] | None = None):
     else:
         print("Serial disabled.")
 
-    # ── Digit classifier for ring-digit association ─────────────────────────
+    # ── Digit classifier & Obstacle detector config ──────────────────────────
     digit_classifier = DigitClassifier()
+    obs_cfg = ObstacleDetectorConfig.from_dict(yaml_cfg)
+    obs_homography, _ = build_perspective_homography(yaml_cfg)
 
     # ── Windows & Display Setup ───────────────────────────────────────────────
-    WIN_QR = "QR Camera (ESC=quit, m=toggle mode)"
+    WIN_QR = "QR / Obstacle Camera (ESC=quit, o=qr/obs, m=block/ring)"
     WIN_BLOCK = "Block/Ring Camera (ESC=quit, m=toggle mode, p=print)"
     WIN_DISPLAY = "Task & Gripper Status Monitor"
 
@@ -302,10 +316,13 @@ def main(argv: list[str] | None = None):
     rx_task_limiter = TaskRxLimiter(MAX_TASK_RX_PER_BOOT)
     rx_limit_warned = False
     mode = MODE_RING if args.mode == "ring" else MODE_BLOCK
+    qr_cam_mode = QR_CAM_MODE_OBSTACLE if args.qr_cam_mode == "obstacle" else QR_CAM_MODE_QR
+    obstacles: list[ObstacleInfo] = []
 
     def trigger_qr_reset():
         nonlocal qr_active, last_task_code, qr_candidate, qr_match_count
         nonlocal qr_send_until, last_qr_send_time, task_code_sent, qr_confirmed
+        nonlocal qr_cam_mode
         # Reset both local QR state and lower-board (0x07) QR data/priority lock
         last_task_code = TaskCode()
         qr_candidate = ""
@@ -314,6 +331,7 @@ def main(argv: list[str] | None = None):
         last_qr_send_time = 0.0
         task_code_sent = False
         qr_confirmed = False
+        qr_cam_mode = QR_CAM_MODE_QR
         rx_task_limiter.reset_active()
         if task_display:
             task_display.set_task_code(None)
@@ -330,9 +348,10 @@ def main(argv: list[str] | None = None):
         else:
             print("[QR Reset] State cleared (QR camera was already scanning).")
 
-    print(f"Running. Initial mode={'RING' if mode == MODE_RING else 'BLOCK'}. "
+    print(f"Running. Initial mode={'RING' if mode == MODE_RING else 'BLOCK'}, "
+          f"qr-cam={'OBSTACLE' if qr_cam_mode == QR_CAM_MODE_OBSTACLE else 'QR'}. "
           f"QR broadcast={args.qr_send_duration}s @ every {args.qr_send_interval}s.\n"
-          "ESC=quit  m=toggle mode  p=print detections  r=reset QR")
+          "ESC=quit  m=toggle mode  o=toggle qr/obstacle  p=print detections  r=reset QR")
 
     # ════════════════════════════════════════════════════════════════════════
     #  MAIN LOOP
@@ -346,6 +365,14 @@ def main(argv: list[str] | None = None):
             if events.new_mode is not None and events.new_mode != mode:
                 mode = events.new_mode
                 print(f"[RX] Mode -> {'RING' if mode == MODE_RING else 'BLOCK'}")
+
+            if events.new_qr_cam_mode is not None and events.new_qr_cam_mode != qr_cam_mode:
+                qr_cam_mode = events.new_qr_cam_mode
+                obstacles = []
+                print(
+                    f"[RX] QR Cam Mode -> "
+                    f"{'OBSTACLE' if qr_cam_mode == QR_CAM_MODE_OBSTACLE else 'QR'}"
+                )
 
             if events.qr_reset:
                 print("[RX] Received MSG_QR_RESET (0x06) from lower board. Resetting QR scanner.")
@@ -388,7 +415,7 @@ def main(argv: list[str] | None = None):
                     task_display.increment_place(events.place_delta)
                     print(f"[RX Gripper] Place {events.place_delta:+d} -> Total: {task_display.place_count}")
 
-        # ── PHASE 1 / 2: QR camera (active until confirmed) ─────────────────
+        # ── PHASE 1 / 2: QR camera (QR scanning or black obstacle detection) ──
         if qr_active and cam_qr:
             ret_qr, frame_qr = cam_qr.read()
             if not ret_qr or frame_qr is None:
@@ -399,41 +426,49 @@ def main(argv: list[str] | None = None):
                 time.sleep(0.005)
             else:
                 consecutive_qr_fails = 0
-                display_qr = frame_qr.copy()
-                if not qr_confirmed and not rx_task_limiter.active:
-                    results, points = qr_detector.detectAndDecode(frame_qr)
-                    if results:
-                        for text, pt in zip(results, points):
-                            tc = parse_task_code(text)
-                            if tc.valid:
-                                if tc.raw == qr_candidate:
-                                    qr_match_count += 1
-                                else:
-                                    qr_candidate = tc.raw
-                                    qr_match_count = 1
-                                print(f"[QR] Candidate: {tc.raw} ({qr_match_count}/3)")
-                                if qr_match_count >= 3:
-                                    last_task_code = tc
-                                    print(f"[QR] Confirmed: {tc.raw}. "
-                                          f"Will broadcast for {args.qr_send_duration}s (every {args.qr_send_interval}s).")
-                                    if task_display:
-                                        task_display.set_task_code(tc.raw)
-                                    if sender:
-                                        sender.send_task_code(tc)  # immediate send
-                                    last_qr_send_time = now
-                                    qr_send_until = now + args.qr_send_duration
-                                    task_code_sent = True
-                                    qr_confirmed = True
-                                    # Keep QR camera running so its window/stream stays live
-                                    break
+                if qr_cam_mode == QR_CAM_MODE_OBSTACLE:
+                    obstacles, display_qr, _ = detect_black_obstacles(
+                        frame_qr, obs_cfg, obs_homography
+                    )
+                    draw_obstacles(display_qr, obstacles)
+                    draw_status(display_qr, f"QR-Cam: OBSTACLE | Found: {len(obstacles)}")
+                else:
+                    obstacles = []
+                    display_qr = frame_qr.copy()
+                    if not qr_confirmed and not rx_task_limiter.active:
+                        results, points = qr_detector.detectAndDecode(frame_qr)
+                        if results:
+                            for text, pt in zip(results, points):
+                                tc = parse_task_code(text)
+                                if tc.valid:
+                                    if tc.raw == qr_candidate:
+                                        qr_match_count += 1
+                                    else:
+                                        qr_candidate = tc.raw
+                                        qr_match_count = 1
+                                    print(f"[QR] Candidate: {tc.raw} ({qr_match_count}/3)")
+                                    if qr_match_count >= 3:
+                                        last_task_code = tc
+                                        print(f"[QR] Confirmed: {tc.raw}. "
+                                              f"Will broadcast for {args.qr_send_duration}s (every {args.qr_send_interval}s).")
+                                        if task_display:
+                                            task_display.set_task_code(tc.raw)
+                                        if sender:
+                                            sender.send_task_code(tc)  # immediate send
+                                        last_qr_send_time = now
+                                        qr_send_until = now + args.qr_send_duration
+                                        task_code_sent = True
+                                        qr_confirmed = True
+                                        # Keep QR camera running so its window/stream stays live
+                                        break
 
-                            pts = pt.astype(int).reshape((-1, 1, 2))
-                            cv2.polylines(display_qr, [pts], True, (0, 255, 0), 2)
-                            cx, cy = pts[:, 0, :].mean(axis=0).astype(int)
-                            cv2.putText(display_qr, f"QR: {text}", (cx, cy - 10),
-                                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                                pts = pt.astype(int).reshape((-1, 1, 2))
+                                cv2.polylines(display_qr, [pts], True, (0, 255, 0), 2)
+                                cx, cy = pts[:, 0, :].mean(axis=0).astype(int)
+                                cv2.putText(display_qr, f"QR: {text}", (cx, cy - 10),
+                                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
-                draw_task_code(display_qr, last_task_code)
+                    draw_task_code(display_qr, last_task_code)
                 cv2.imshow(WIN_QR, display_qr)
 
         # ── Block / Ring camera ────────────────────────────────────────────
@@ -501,8 +536,10 @@ def main(argv: list[str] | None = None):
         else:
             status += " | Serial: off"
 
-        # QR / task-code status indicator
-        if qr_active and not qr_confirmed:
+        # QR / task-code / obstacle status indicator
+        if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
+            status += f" | QR-Cam: OBSTACLE ({len(obstacles)})"
+        elif qr_active and not qr_confirmed:
             status += f" | QR: scanning ({qr_match_count}/3)"
         elif last_task_code.valid and now < qr_send_until:
             remaining = qr_send_until - now
@@ -551,6 +588,16 @@ def main(argv: list[str] | None = None):
                         print(f"[Vision BLOCK] {len(blocks)} block(s): {', '.join(desc_list)}")
                     else:
                         print("[Vision BLOCK] 0 block(s): none")
+            if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
+                if obstacles:
+                    obs_desc = ", ".join(
+                        f"W={o.width} H={o.height} A={o.area:.0f} Base=({o.base_x},{o.base_y})"
+                        + (f" TD=({o.topdown_xy[0]:.0f},{o.topdown_xy[1]:.0f})" if o.topdown_xy else "")
+                        for o in obstacles
+                    )
+                    print(f"[Vision OBSTACLE] {len(obstacles)} obstacle(s): {obs_desc}")
+                else:
+                    print("[Vision OBSTACLE] 0 obstacle(s): none")
             last_send_time = now
 
         # ── Keyboard ─────────────────────────────────────────────────────────
@@ -560,6 +607,15 @@ def main(argv: list[str] | None = None):
         elif key == ord("m"):  # toggle mode manually
             mode = MODE_BLOCK if mode == MODE_RING else MODE_RING
             print(f"[key] Mode -> {'RING' if mode == MODE_RING else 'BLOCK'}")
+        elif key == ord("o"):  # toggle qr-camera mode manually (QR / OBSTACLE)
+            qr_cam_mode = (
+                QR_CAM_MODE_QR if qr_cam_mode == QR_CAM_MODE_OBSTACLE else QR_CAM_MODE_OBSTACLE
+            )
+            obstacles = []
+            print(
+                f"[key] QR Cam Mode -> "
+                f"{'OBSTACLE' if qr_cam_mode == QR_CAM_MODE_OBSTACLE else 'QR'}"
+            )
         elif key == ord("r"):  # manual reset QR code scanning
             print("[key] Manual QR reset triggered.")
             trigger_qr_reset()
@@ -579,6 +635,18 @@ def main(argv: list[str] | None = None):
                         print(f"  block [{b.color:9s}] center=({b.cx:4d},{b.cy:4d}) r={b.radius:3d}")
                 else:
                     print("  [Vision BLOCK] No blocks detected in current frame.")
+            if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
+                if obstacles:
+                    print(f"[Current Detections: {len(obstacles)} Obstacle(s)]")
+                    for idx, o in enumerate(obstacles, start=1):
+                        td_str = (
+                            f" td=({o.topdown_xy[0]:.1f},{o.topdown_xy[1]:.1f})"
+                            if o.topdown_xy else ""
+                        )
+                        print(f"  obstacle #{idx} {o.width}x{o.height} area={o.area:.0f} "
+                              f"base=({o.base_x},{o.base_y}){td_str}")
+                else:
+                    print("  [Vision OBSTACLE] No obstacles detected in current frame.")
         elif key in (ord("1"), ord("+"), ord("=")):
             if task_display:
                 task_display.increment_pick(1)

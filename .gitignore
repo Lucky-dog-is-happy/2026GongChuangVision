@@ -37,4 +37,6 @@ black_review_output/
 ring_review_output/
 topdown_review_output/
 obstacle_review_output/
+perspective_output/
 perspective_compare/
+agv_vision_pro/
