@@ -5,8 +5,9 @@ import struct
 import sys
 from queue import Empty
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from .config import BlockInfo, RingInfo, TaskCode
+from .qr_code import parse_task_code
 
 try:
     from .comm import SerialConfig, RdlcSerialLink
@@ -24,6 +25,9 @@ MSG_TASK_CODE = 0x03      # 任务码（上位机->下位机）
 MSG_MODE_CMD = 0x04       # 检测模式指令（下位机->上位机）
 MSG_GRIPPER_COUNT = 0x05  # 抓取与放置统计指令（下位机->上位机）
 MSG_QR_RESET = 0x06       # 刷新/重新识别二维码指令（下位机->上位机）
+MSG_TASK_RX = 0x07        # 下位机上报二维码识别信息（下位机->上位机）
+
+MAX_TASK_RX_PER_BOOT = 5  # 单次重启最多接受下位机二维码信息次数
 
 MODE_BLOCK = 0            # 识别物料
 MODE_RING = 1             # 识别色环
@@ -45,6 +49,40 @@ class SerialRxEvents:
     set_pick: int | None = None
     set_place: int | None = None
     qr_reset: bool = False
+    task_codes: list[str] = field(default_factory=list)
+
+
+class TaskRxLimiter:
+    """Accept at most `max_accepts` valid lower-board task codes per process boot."""
+
+    def __init__(self, max_accepts: int = MAX_TASK_RX_PER_BOOT):
+        self.max_accepts = max_accepts
+        self.accepted_count = 0
+        self.active = False
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.max_accepts - self.accepted_count)
+
+    @property
+    def has_accepted(self) -> bool:
+        """True once at least one valid lower-board task code was accepted this boot."""
+        return self.accepted_count > 0
+
+    def reset_active(self) -> None:
+        """Clear lower-board QR data lock (e.g. on MSG_QR_RESET) while keeping per-boot quota."""
+        self.active = False
+
+    def try_accept(self, raw_text: str) -> tuple[bool, TaskCode | None, str]:
+        """Validate and consume one accept slot if under the per-boot limit."""
+        if self.accepted_count >= self.max_accepts:
+            return False, None, "limit_reached"
+        tc = parse_task_code(raw_text)
+        if not tc.valid:
+            return False, tc, "invalid"
+        self.accepted_count += 1
+        self.active = True
+        return True, tc, "accepted"
 
 
 class SerialSender:
@@ -171,6 +209,11 @@ class SerialSender:
 
                 elif msg_id == MSG_QR_RESET:
                     events.qr_reset = True
+
+                elif msg_id == MSG_TASK_RX and len(payload) > 1:
+                    raw_text = payload[1:].split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+                    if raw_text:
+                        events.task_codes.append(raw_text)
 
             except Empty:
                 break

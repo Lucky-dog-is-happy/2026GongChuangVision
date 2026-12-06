@@ -25,6 +25,7 @@ PHASE 4  Black Ring detection (MODE_RING)
 
 import argparse
 import os
+from pathlib import Path
 import sys
 import time
 
@@ -41,11 +42,16 @@ from .digit import DigitClassifier
 from .display import draw_blocks, draw_rings, draw_status, draw_task_code
 from .qr_code import init_qr_detector, parse_task_code
 from .serial_comm import (
+    MAX_TASK_RX_PER_BOOT,
     MODE_BLOCK,
     MODE_RING,
     SerialSender,
+    TaskRxLimiter,
 )
 from .status_display import TaskDisplay
+from .yaml_config import load_yaml_file
+
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
 
 
 def parse_camera_src(val: str) -> int | str:
@@ -56,8 +62,54 @@ def parse_camera_src(val: str) -> int | str:
     return val
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _yaml_defaults(cfg: dict) -> dict:
+    """Map config.yaml sections onto argparse destination names."""
+    if not cfg:
+        return {}
+    cam = cfg.get("camera", {}) or {}
+    ser = cfg.get("serial", {}) or {}
+    mode_sec = cfg.get("mode", {}) or {}
+    disp = cfg.get("display", {}) or {}
+    blk = cfg.get("block", {}) or {}
+    ring = cfg.get("ring", {}) or {}
+
+    mapping = {
+        "qr_camera": cam.get("qr_camera"),
+        "block_camera": cam.get("block_camera"),
+        "no_qr": cam.get("no_qr"),
+        "width": cam.get("width"),
+        "height": cam.get("height"),
+        "flip_h": cam.get("flip_h"),
+        "flip_v": cam.get("flip_v"),
+        "serial_port": ser.get("port"),
+        "baudrate": ser.get("baudrate"),
+        "no_serial": ser.get("no_serial"),
+        "send_interval": ser.get("send_interval"),
+        "qr_send_interval": ser.get("qr_send_interval"),
+        "qr_send_duration": ser.get("qr_send_duration"),
+        "mode": mode_sec.get("initial_mode"),
+        "no_display": disp.get("no_display"),
+        "no_fullscreen": disp.get("no_fullscreen"),
+        "block_min_radius": blk.get("min_radius"),
+        "block_max_radius": blk.get("max_radius"),
+        "block_min_circularity": blk.get("min_circularity"),
+        "block_min_fill": blk.get("min_fill"),
+        "block_min_aspect": blk.get("min_aspect"),
+        "ring_min_radius": ring.get("min_radius"),
+        "ring_max_radius": ring.get("max_radius"),
+        "ring_min_area": ring.get("min_area"),
+        "ring_param2": ring.get("param2"),
+        "digit_min_conf": ring.get("digit_min_conf"),
+    }
+    return {k: v for k, v in mapping.items() if v is not None}
+
+
+def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Upper machine: QR + color block/black-ring detector")
+
+    parser.add_argument("--config", type=str,
+                        default=str(config_path or DEFAULT_CONFIG_PATH),
+                        help="Path to YAML config file (default: config.yaml)")
 
     # Camera defaults: QR=0, Block=/dev/video0
     parser.add_argument("--qr-camera", type=str, default="4",
@@ -118,12 +170,38 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Disable full-screen task code & gripper status display (enabled by default)")
     parser.add_argument("--no-fullscreen", action="store_true",
                         help="Run display in windowed mode instead of fullscreen")
+    if yaml_cfg:
+        defaults = _yaml_defaults(yaml_cfg)
+        if "qr_camera" in defaults:
+            defaults["qr_camera"] = str(defaults["qr_camera"])
+        if "block_camera" in defaults:
+            defaults["block_camera"] = str(defaults["block_camera"])
+        parser.set_defaults(**defaults)
     return parser
 
 
 def main(argv: list[str] | None = None):
-    parser = build_parser()
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", type=str, default=None)
+    pre_args, _ = pre.parse_known_args(argv)
+
+    if pre_args.config is not None:
+        cfg_path = Path(pre_args.config)
+        if not cfg_path.exists():
+            print(f"[ERROR] Config file not found: {cfg_path}", file=sys.stderr)
+            sys.exit(1)
+        yaml_cfg = load_yaml_file(cfg_path)
+    elif DEFAULT_CONFIG_PATH.exists():
+        cfg_path = DEFAULT_CONFIG_PATH
+        yaml_cfg = load_yaml_file(cfg_path)
+    else:
+        cfg_path = DEFAULT_CONFIG_PATH
+        yaml_cfg = {}
+
+    parser = build_parser(yaml_cfg=yaml_cfg, config_path=cfg_path)
     args = parser.parse_args(argv)
+    if yaml_cfg:
+        print(f"Loaded config: {cfg_path}")
 
     # ── List ports and exit ──────────────────────────────────────────────────
     if args.list_ports:
@@ -221,23 +299,27 @@ def main(argv: list[str] | None = None):
     consecutive_block_fails = 0
     consecutive_qr_fails = 0
     qr_confirmed = False   # keep QR camera running & visible after confirmation
+    rx_task_limiter = TaskRxLimiter(MAX_TASK_RX_PER_BOOT)
+    rx_limit_warned = False
     mode = MODE_RING if args.mode == "ring" else MODE_BLOCK
 
     def trigger_qr_reset():
         nonlocal qr_active, last_task_code, qr_candidate, qr_match_count
         nonlocal qr_send_until, last_qr_send_time, task_code_sent, qr_confirmed
-        if args.no_qr or cam_qr is None:
-            print("[QR Reset] Ignored: QR camera is disabled (--no-qr).")
-            return
+        # Reset both local QR state and lower-board (0x07) QR data/priority lock
         last_task_code = TaskCode()
         qr_candidate = ""
         qr_match_count = 0
         qr_send_until = 0.0
         last_qr_send_time = 0.0
         task_code_sent = False
-        qr_confirmed = False   # resume QR scanning; camera stays open
+        qr_confirmed = False
+        rx_task_limiter.reset_active()
         if task_display:
             task_display.set_task_code(None)
+        if args.no_qr or cam_qr is None:
+            print("[QR Reset] Cleared task code state (QR camera is disabled via --no-qr).")
+            return
         if not qr_active:
             cv2.namedWindow(WIN_QR)
             qr_active = cam_qr.start()
@@ -269,6 +351,28 @@ def main(argv: list[str] | None = None):
                 print("[RX] Received MSG_QR_RESET (0x06) from lower board. Resetting QR scanner.")
                 trigger_qr_reset()
 
+            for raw_tc in events.task_codes:
+                accepted, tc, reason = rx_task_limiter.try_accept(raw_tc)
+                if accepted and tc is not None:
+                    last_task_code = tc
+                    qr_confirmed = True
+                    qr_send_until = 0.0
+                    if task_display:
+                        task_display.set_task_code(tc.raw)
+                        cv2.imshow(WIN_DISPLAY, task_display.render_frame())
+                    print(
+                        f"[RX TaskCode] Accepted ({rx_task_limiter.accepted_count}/"
+                        f"{rx_task_limiter.max_accepts}): {tc.raw}"
+                    )
+                elif reason == "invalid":
+                    print(f"[RX TaskCode] Invalid task code ignored: {raw_tc!r}")
+                elif reason == "limit_reached" and not rx_limit_warned:
+                    print(
+                        f"[RX TaskCode] Reached max accepts ({rx_task_limiter.max_accepts}) "
+                        "for this boot; ignoring further 0x07 frames."
+                    )
+                    rx_limit_warned = True
+
             if task_display:
                 if events.set_pick is not None:
                     task_display.set_counts(pick=events.set_pick)
@@ -296,7 +400,7 @@ def main(argv: list[str] | None = None):
             else:
                 consecutive_qr_fails = 0
                 display_qr = frame_qr.copy()
-                if not qr_confirmed:
+                if not qr_confirmed and not rx_task_limiter.active:
                     results, points = qr_detector.detectAndDecode(frame_qr)
                     if results:
                         for text, pt in zip(results, points):
@@ -398,7 +502,7 @@ def main(argv: list[str] | None = None):
             status += " | Serial: off"
 
         # QR / task-code status indicator
-        if qr_active:
+        if qr_active and not qr_confirmed:
             status += f" | QR: scanning ({qr_match_count}/3)"
         elif last_task_code.valid and now < qr_send_until:
             remaining = qr_send_until - now

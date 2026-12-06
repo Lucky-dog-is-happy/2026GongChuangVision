@@ -71,7 +71,7 @@ uv sync
 ### 1. 常用模式快速指令
 
 #### 场景 A：默认标准实机启动（比赛/全功能联调）
-启用双摄像头（QR码扫描 + `/dev/video20` 物料相机）、串口通信（`/dev/ttyUSB0` 115200）以及全屏大屏 UI 状态显示：
+启用双摄像头（QR码扫描 `4` + `/dev/video0` 物料相机）、串口通信（`/dev/ttyS1` 115200）以及全屏大屏 UI 状态显示：
 ```bash
 uv run python run_upper.py
 ```
@@ -153,11 +153,11 @@ uv run python run_upper.py --list-ports
 
 | 参数名 | 默认值 | 类型 | 功能说明 |
 |:---|:---:|:---:|:---|
-| `--block-camera` | `/dev/video20` | str/int | 物料与黑环检测摄像头设备路径或编号 |
-| `--qr-camera` | `0` | str/int | 二维码识别摄像头设备编号或路径 |
+| `--block-camera` | `/dev/video0` | str/int | 物料与黑环检测摄像头设备路径或编号 |
+| `--qr-camera` | `4` | str/int | 二维码识别摄像头设备编号或路径 |
 | `--no-qr` | `False` | bool | 禁用二维码相机（单摄模式：仅物料相机 + 串口） |
 | `--width` / `--height` | `640` / `480` | int | 摄像头采集分辨率宽度与高度 |
-| `--serial-port` | `/dev/ttyUSB0` | str | 下位机通信串口路径 |
+| `--serial-port` | `/dev/ttyS1` | str | 下位机通信串口路径 |
 | `--baudrate` | `115200` | int | 串口波特率 |
 | `--no-serial` | `False` | bool | 禁用串口输出（无硬件调试模式） |
 | `--list-ports` | - | action | 打印主机当前所有可用串口号并退出 |
@@ -166,11 +166,12 @@ uv run python run_upper.py --list-ports
 | `--mode` | `block` | choice | 初始识别模式：`block`（物料色块）/ `ring`（黑环与数字） |
 | `--block-min-radius` | `20` | int | 物料色块最小半径（px） |
 | `--block-max-radius` | `150` | int | 物料色块最大半径（px） |
-| `--ring-min-radius` | `60` | int | 黑色圆环最小检测半径（px，滤除细小螺丝孔/杂点） |
-| `--ring-max-radius` | `200` | int | 黑色圆环最大检测半径（px） |
-| `--ring-min-area` | `100` | int | 环带内有效黑像素基准阈值（代码内自动支持周长自适应） |
-| `--ring-param2` | `0.72` | float | 霍夫圆变换圆度/完美度阈值（HOUGH_GRADIENT_ALT，0.0~1.0） |
-| `--digit-min-conf` | `0.65` | float | 环内数字识别置信度底线门槛（低于该值自动保底上报为 5，防止误判） |
+| `--ring-min-radius` | `25` | int | 黑色圆环最小检测半径（px，支持高位远距圆环） |
+| `--ring-max-radius` | `220` | int | 黑色圆环最大检测半径（px） |
+| `--ring-min-area` | `40` | int | 环带内有效黑像素基准阈值（代码内自动支持周长自适应） |
+| `--ring-param2` | `0.62` | float | 霍夫圆变换圆度/完美度阈值（HOUGH_GRADIENT_ALT，0.0~1.0） |
+| `--digit-min-conf` | `0.55` | float | 环内数字识别置信度底线门槛（低于该值不作为有效环目标上报） |
+| `--flip-h` / `--flip-v` | `False` | bool | 水平或垂直翻转物料摄像头画面 |
 | `--no-display` | `False` | bool | 关闭全屏任务码与机械臂抓取/放置监控屏 |
 | `--no-fullscreen` | `False` | bool | 将监控屏以 1280×720 窗口化模式运行 |
 
@@ -196,11 +197,12 @@ HEAD(0xC0) | SRC(1B) | DST(1B) | LEN_LO(1B) | LEN_HI(1B) | PAYLOAD(0~128B) | CRC
 | 消息 ID | 标识符 | 方向 | 功能载荷格式 |
 |:---:|:---|:---:|:---|
 | `0x01` | **MSG_VISION** | 上位机 $\to$ 下位机 | **物料色块批量上报**（0 ~ 3 目标）：<br>`[0x01] [count(1B)] + [color_id(1B) cx(4B) cy(4B) radius(4B)] * count`<br>• count=0 表示当前无物料（载荷 `0x01 0x00`，兼通信心跳与坐标清零）<br>• color_id: 1=红, 2=黄, 3=蓝, 4=绿, 5=黑, 6=浅蓝；坐标与半径为小端浮点数 |
-| `0x02` | **MSG_RING** | 上位机 $\to$ 下位机 | **黑色圆环与数字批量上报**（0 ~ 3 目标）：<br>`[0x02] [count(1B)] + [target_id(1B) cx(4B) cy(4B) radius(4B)] * count`<br>• count=0 表示当前视野无黑环（载荷 `0x02 0x00`，兼通信心跳与坐标清零）<br>• **target_id**: `1`、`2`、`3` 对应环内识别出的数字编号；`5` 为仅见黑环未看清数字 |
+| `0x02` | **MSG_RING** | 上位机 $\to$ 下位机 | **黑色圆环与数字批量上报**（0 ~ 3 目标）：<br>`[0x02] [count(1B)] + [target_id(1B) cx(4B) cy(4B) radius(4B)] * count`<br>• count=0 表示当前视野无有效数字圆环（载荷 `0x02 0x00`，兼通信心跳与坐标清零）<br>• **target_id**: 仅上报环内识别出有效数字的 `1`、`2`、`3`（已取消 ID `5`） |
 | `0x03` | **MSG_TASK** | 上位机 $\to$ 下位机 | **二维码任务码字符串**：<br>`[0x03] [UTF-8 string bytes...]`（如 `156+123+516+231`） |
 | `0x04` | **MSG_MODE_CMD** | 下位机 $\to$ 上位机 | **下位机控制模式切换**：<br>`[0x04] [mode(1B)]`（`0x00`=识别物料，`0x01`=识别圆环） |
 | `0x05` | **MSG_GRIPPER_COUNT** | 下位机 $\to$ 上位机 | **抓取与放置统计更新**：<br>`[0x05] [action(1B)]`<br>• `0x01` 抓取+1, `0x02` 抓取-1, `0x03` 放置+1, `0x04` 放置-1, `0x05` 清零<br>• `[0x05] [0x10] [pick(1B)] [place(1B)]` 绝对值精确同步 |
-| `0x06` | **MSG_QR_RESET** | 下位机 $\to$ 上位机 | **刷新/重新识别二维码**：<br>`[0x06] [0x01]`（清空已锁任务码并重新开启二维码相机扫描） |
+| `0x06` | **MSG_QR_RESET** | 下位机 $\to$ 上位机 | **刷新/重新识别二维码**：<br>`[0x06] [0x01]`（清空本地与下位机 `0x07` 发来的任务码并重新开启二维码相机扫描） |
+| `0x07` | **MSG_TASK_RX** | 下位机 $\to$ 上位机 | **下位机上报二维码任务码**：<br>`[0x07] [UTF-8 string bytes...]`（如 `156+123+516+231` 或 12 位数字；优先级高于本地 QR，立即更新 UI，单次重启最多接受 5 次有效帧，可被 `0x06` 清空当前值） |
 
 ---
 

@@ -35,3 +35,6 @@ Photo from*.jpeg
 blue_review_output/
 black_review_output/
 ring_review_output/
+topdown_review_output/
+obstacle_review_output/
+perspective_compare/

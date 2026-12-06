@@ -25,17 +25,21 @@ def init_qr_detector():
 
 
 def parse_task_code(text: str) -> TaskCode:
-    """Parse task code string like '156+123+516+231' into TaskCode.
+    """Parse task code string like '156+123+516+231' (or 12 digits '156123516231') into TaskCode.
 
     Format: group1_colors + group1_positions + group2_colors + group2_positions
     Each group is a 3-digit number, each digit 1-6.
     """
-    tc = TaskCode(raw=text)
-    text = text.strip()
-    parts = text.split("+")
+    cleaned = text.replace("\x00", "").strip()
+    if len(cleaned) == 12 and cleaned.isdigit():
+        cleaned = f"{cleaned[0:3]}+{cleaned[3:6]}+{cleaned[6:9]}+{cleaned[9:12]}"
+    tc = TaskCode(raw=cleaned)
+    parts = cleaned.split("+")
     if len(parts) != 4:
         return tc
     try:
+        if not all(len(p) == 3 and p.isdigit() for p in parts):
+            return tc
         nums = [int(p) for p in parts]
         if not all(100 <= n <= 999 for n in nums):
             return tc

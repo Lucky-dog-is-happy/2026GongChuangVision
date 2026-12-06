@@ -1,0 +1,77 @@
+# 上位机常用运行参数配置文件
+# 修改本文件后直接运行 `uv run python run_upper.py` 即可生效；
+# 若同时传入命令行参数（如 `--no-serial`、`--mode ring`），命令行参数优先。
+
+camera:
+  qr_camera: "4"
+  block_camera: "/dev/video0"
+  no_qr: false
+  width: 640
+  height: 480
+  flip_h: false
+  flip_v: false
+
+serial:
+  port: "/dev/ttyS1"
+  baudrate: 115200
+  no_serial: false
+  send_interval: 0.5
+  qr_send_interval: 0.1
+  qr_send_duration: 5.0
+
+mode:
+  initial_mode: "block"   # block (物料) 或 ring (黑环数字)
+
+display:
+  no_display: false
+  no_fullscreen: false
+
+block:
+  min_radius: 20
+  max_radius: 150
+  min_circularity: 0.55
+  min_fill: 0.54
+  min_aspect: 0.60
+
+ring:
+  min_radius: 25
+  max_radius: 220
+  min_area: 40
+  param2: 0.62
+  digit_min_conf: 0.55
+
+# 黑色圆柱障碍物实测参数 (基于 raw_images/digits_68..94 实拍标定)
+obstacle:
+  flip_180: true          # QR 摄像头倒置安装，启用 180 度翻转扶正
+  v_max: 70
+  s_max: 130
+  h_min: 0
+  h_max: 180
+  roi_y_min: 85           # 屏蔽图像上方场外背景/天顶区域
+  roi_left_x_max: 260
+  roi_left_y_min: 105     # 屏蔽左上角玻璃/桌椅杂物区
+  morph_kernel: 3
+  open_ite: 1
+  close_ite: 1
+  min_area: 160.0
+  max_area: 30000.0
+  min_hw_ratio: 0.90      # 竖直圆柱高度/宽度比下限，过滤水平线噪点
+  min_rot_fill: 0.42
+  min_solidity: 0.55
+  max_core_v: 32.0        # 轮廓内部核心亮度均值上限，过滤浅灰阴影与背景
+
+# 垂直俯视赛场透视变换参数 (零黑边 1:1 最大内接矩形方案，基于赛道标定正方形 deg=-8 水平校正)
+perspective:
+  flip_180: true
+  src_quad:
+    - [218.92, 160.06]
+    - [484.84, 160.85]
+    - [634.22, 335.57]
+    - [6.80, 327.29]
+  dst_quad:
+    - [0, 0]
+    - [479, 0]
+    - [479, 762]
+    - [0, 762]
+  out_width: 480
+  out_height: 763
