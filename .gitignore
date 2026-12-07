@@ -39,4 +39,6 @@ topdown_review_output/
 obstacle_review_output/
 perspective_output/
 perspective_compare/
+ipm_bev_output/
 agv_vision_pro/
+*.mp4

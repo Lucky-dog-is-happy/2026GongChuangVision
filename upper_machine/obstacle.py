@@ -1,6 +1,7 @@
 """Solid black cylindrical obstacle detector calibrated for upside-down track QR camera."""
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 
 import cv2
@@ -9,6 +10,15 @@ import numpy as np
 from .yaml_config import load_yaml_file
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
+
+
+@dataclass
+class ZonePolygon:
+    zone_id: int
+    name: str
+    points: np.ndarray  # shape (N, 2) float32 in top-down pixel coordinates
+    color_bgr: tuple[int, int, int] = (0, 220, 0)
+    centroid: tuple[int, int] = (0, 0)
 
 
 @dataclass
@@ -26,6 +36,8 @@ class ObstacleInfo:
     rot_fill: float
     solidity: float
     topdown_xy: tuple[float, float] | None = None
+    zone_id: int | None = None
+    zone_name: str | None = None
 
 
 @dataclass
@@ -106,6 +118,108 @@ def build_perspective_homography(yaml_data: dict | None = None) -> tuple[np.ndar
     return matrix, (out_w, out_h)
 
 
+def build_homography_from_ipm_json(
+    calib_path: str | Path,
+    frame_size: tuple[int, int] | None = None,
+) -> tuple[np.ndarray, tuple[int, int]]:
+    """Build 3x3 homography from ipm_calibration.json, scaling src_pts to frame_size if needed."""
+    data = json.loads(Path(calib_path).read_text(encoding="utf-8"))
+    src = np.asarray(data["src_pts"], dtype=np.float32).reshape(4, 2)
+    dst = np.asarray(data["dst_pts"], dtype=np.float32).reshape(4, 2)
+    out_w = int(data["out_width"])
+    out_h = int(data["out_height"])
+
+    if frame_size is not None:
+        fw, fh = int(frame_size[0]), int(frame_size[1])
+        ref_w = int(data.get("ref_width", fw))
+        ref_h = int(data.get("ref_height", fh))
+        if ref_w > 0 and ref_h > 0 and (fw, fh) != (ref_w, ref_h):
+            src = src.copy()
+            src[:, 0] *= fw / float(ref_w)
+            src[:, 1] *= fh / float(ref_h)
+
+    matrix = cv2.getPerspectiveTransform(src, dst)
+    return matrix, (out_w, out_h)
+
+
+def apply_ipm_obstacle_overrides(
+    cfg: ObstacleDetectorConfig,
+    calib_path: str | Path,
+) -> ObstacleDetectorConfig:
+    """Apply optional obstacle_overrides stored in ipm_calibration.json."""
+    data = json.loads(Path(calib_path).read_text(encoding="utf-8"))
+    ov = data.get("obstacle_overrides")
+    if not isinstance(ov, dict):
+        return cfg
+    if "flip_180" in ov:
+        cfg.flip_180 = bool(ov["flip_180"])
+    if "roi_y_min" in ov:
+        cfg.roi_y_min = int(ov["roi_y_min"])
+    if "roi_left_x_max" in ov:
+        cfg.roi_left_x_max = int(ov["roi_left_x_max"])
+    if "roi_left_y_min" in ov:
+        cfg.roi_left_y_min = int(ov["roi_left_y_min"])
+    if "max_core_v" in ov:
+        cfg.max_core_v = float(ov["max_core_v"])
+    if "v_max" in ov:
+        cfg.v_max = int(ov["v_max"])
+    if "s_max" in ov:
+        cfg.s_max = int(ov["s_max"])
+    return cfg
+
+
+def load_zones_from_yaml(
+    zones_yaml: str | Path,
+    target_size: tuple[int, int] | None = None,
+) -> list[ZonePolygon]:
+    """Load named polygon zones from polygon_zones.py YAML output."""
+    data = load_yaml_file(zones_yaml)
+    src_w = int(data.get("image_width", target_size[0] if target_size else 1200))
+    src_h = int(data.get("image_height", target_size[1] if target_size else 1000))
+    sx = (target_size[0] / float(src_w)) if (target_size and src_w > 0) else 1.0
+    sy = (target_size[1] / float(src_h)) if (target_size and src_h > 0) else 1.0
+
+    zones: list[ZonePolygon] = []
+    for idx, z in enumerate(data.get("zones", []) or [], start=1):
+        raw_pts = z.get("points", [])
+        if len(raw_pts) < 3:
+            continue
+        pts = np.asarray(raw_pts, dtype=np.float32).reshape(-1, 2)
+        pts[:, 0] *= sx
+        pts[:, 1] *= sy
+
+        raw_col = z.get("color_bgr", [0, 220, 0])
+        color = (int(raw_col[0]), int(raw_col[1]), int(raw_col[2])) if len(raw_col) >= 3 else (0, 220, 0)
+        raw_cent = z.get("centroid")
+        if raw_cent and len(raw_cent) >= 2:
+            cent = (int(round(float(raw_cent[0]) * sx)), int(round(float(raw_cent[1]) * sy)))
+        else:
+            cent = (int(round(float(pts[:, 0].mean()))), int(round(float(pts[:, 1].mean()))))
+
+        zones.append(
+            ZonePolygon(
+                zone_id=int(z.get("id", idx)),
+                name=str(z.get("name", f"zone_{idx}")),
+                points=pts,
+                color_bgr=color,
+                centroid=cent,
+            )
+        )
+    return zones
+
+
+def locate_point_in_zones(
+    point_xy: tuple[float, float],
+    zones: list[ZonePolygon],
+) -> ZonePolygon | None:
+    """Return the first ZonePolygon containing point_xy (top-down coordinates), or None."""
+    pt = (float(point_xy[0]), float(point_xy[1]))
+    for zone in zones:
+        if cv2.pointPolygonTest(zone.points, pt, False) >= 0.0:
+            return zone
+    return None
+
+
 def load_zone_mask_from_yaml(zones_yaml: str | Path, width: int = 640, height: int = 480) -> np.ndarray:
     """Create a binary mask from polygon_zones.py YAML output."""
     data = load_yaml_file(zones_yaml)
@@ -127,6 +241,9 @@ def detect_black_obstacles(
     cfg: ObstacleDetectorConfig | None = None,
     homography: np.ndarray | None = None,
     zone_mask_topdown: np.ndarray | None = None,
+    zones: list[ZonePolygon] | None = None,
+    filter_by_zones: bool = False,
+    max_obstacles: int | None = None,
 ) -> tuple[list[ObstacleInfo], np.ndarray, np.ndarray]:
     """Detect solid black cylindrical obstacles in a frame.
 
@@ -139,6 +256,9 @@ def detect_black_obstacles(
     h_img, w_img = work.shape[:2]
     scale_y = h_img / 480.0
     scale_x = w_img / 640.0
+    area_scale = scale_x * scale_y
+    min_area_scaled = cfg.min_area * area_scale
+    max_area_scaled = cfg.max_area * area_scale
 
     hsv = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
     lower = np.array([min(cfg.h_min, cfg.h_max), 0, 0], dtype=np.uint8)
@@ -169,7 +289,7 @@ def detect_black_obstacles(
 
     for cnt in contours:
         area = float(cv2.contourArea(cnt))
-        if area < cfg.min_area or area > cfg.max_area:
+        if area < min_area_scaled or area > max_area_scaled:
             continue
 
         x, y, w, h = cv2.boundingRect(cnt)
@@ -198,6 +318,8 @@ def detect_black_obstacles(
         base_x = int(x + w // 2)
         base_y = int(y + h)
         topdown_xy: tuple[float, float] | None = None
+        zone_id: int | None = None
+        zone_name: str | None = None
         if homography is not None:
             pt = np.array([[[float(base_x), float(base_y)]]], dtype=np.float32)
             mapped = cv2.perspectiveTransform(pt, homography)[0][0]
@@ -207,6 +329,13 @@ def detect_black_obstacles(
                 zh, zw = zone_mask_topdown.shape[:2]
                 ix, iy = int(round(tx)), int(round(ty))
                 if not (0 <= ix < zw and 0 <= iy < zh and zone_mask_topdown[iy, ix] > 0):
+                    continue
+            if zones:
+                matched_zone = locate_point_in_zones(topdown_xy, zones)
+                if matched_zone is not None:
+                    zone_id = matched_zone.zone_id
+                    zone_name = matched_zone.name
+                elif filter_by_zones:
                     continue
 
         obstacles.append(
@@ -224,10 +353,14 @@ def detect_black_obstacles(
                 rot_fill=rot_fill,
                 solidity=solidity,
                 topdown_xy=topdown_xy,
+                zone_id=zone_id,
+                zone_name=zone_name,
             )
         )
 
     obstacles.sort(key=lambda o: o.area, reverse=True)
+    if max_obstacles is not None and max_obstacles > 0:
+        obstacles = obstacles[:max_obstacles]
     return obstacles, work, mask
 
 
@@ -237,11 +370,58 @@ def draw_obstacles(display: np.ndarray, obstacles: list[ObstacleInfo]) -> None:
         color = (0, 255, 0) if idx == 1 else (0, 180, 255)
         cv2.rectangle(display, (ob.x, ob.y), (ob.x + ob.width, ob.y + ob.height), color, 2)
         cv2.circle(display, (ob.base_x, ob.base_y), 4, (0, 0, 255), -1)
-        label = f"Obs#{idx} {ob.width}x{ob.height} A={ob.area:.0f} V={ob.core_v:.0f}"
+        zone_tag = f" [{ob.zone_name}]" if ob.zone_name else ""
+        label = f"Obs#{idx}{zone_tag} {ob.width}x{ob.height} A={ob.area:.0f} V={ob.core_v:.0f}"
         cv2.putText(display, label, (ob.x, max(16, ob.y - 6)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 2)
         if ob.topdown_xy is not None:
             tx, ty = ob.topdown_xy
-            cv2.putText(display, f"TD=({tx:.0f},{ty:.0f})",
+            td_label = f"TD=({tx:.0f},{ty:.0f})" + (f" -> {ob.zone_name}" if ob.zone_name else "")
+            cv2.putText(display, td_label,
                         (ob.x, min(display.shape[0] - 6, ob.y + ob.height + 16)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 220, 0), 1)
+
+
+def draw_topdown_zones(
+    topdown_img: np.ndarray,
+    zones: list[ZonePolygon],
+    obstacles: list[ObstacleInfo],
+) -> np.ndarray:
+    """Overlay annotated polygon zones and obstacle top-down projections on BEV image."""
+    vis = topdown_img.copy()
+    occupied_ids = {ob.zone_id for ob in obstacles if ob.zone_id is not None}
+
+    if zones:
+        overlay = vis.copy()
+        for zone in zones:
+            pts_i = np.round(zone.points).astype(np.int32).reshape((-1, 1, 2))
+            if zone.zone_id in occupied_ids:
+                cv2.fillPoly(overlay, [pts_i], (0, 0, 255))
+            else:
+                cv2.fillPoly(overlay, [pts_i], zone.color_bgr)
+        cv2.addWeighted(overlay, 0.28, vis, 0.72, 0.0, vis)
+
+        for zone in zones:
+            pts_i = np.round(zone.points).astype(np.int32).reshape((-1, 1, 2))
+            is_occ = zone.zone_id in occupied_ids
+            edge_col = (0, 0, 255) if is_occ else zone.color_bgr
+            cv2.polylines(vis, [pts_i], isClosed=True, color=edge_col, thickness=3 if is_occ else 1)
+            cx, cy = zone.centroid
+            cv2.putText(vis, zone.name, (max(4, cx - 28), max(16, cy)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 2)
+            cv2.putText(vis, zone.name, (max(4, cx - 28), max(16, cy)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, edge_col, 1)
+
+    for idx, ob in enumerate(obstacles, start=1):
+        if ob.topdown_xy is None:
+            continue
+        tx, ty = int(round(ob.topdown_xy[0])), int(round(ob.topdown_xy[1]))
+        cv2.circle(vis, (tx, ty), 9, (0, 255, 255), -1)
+        cv2.circle(vis, (tx, ty), 10, (0, 0, 0), 2)
+        tag = f"#{idx} {ob.zone_name or 'outside'}"
+        cv2.putText(vis, tag, (tx + 12, max(20, ty + 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 0, 0), 3)
+        cv2.putText(vis, tag, (tx + 12, max(20, ty + 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 255, 255), 2)
+
+    return vis

@@ -15,9 +15,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from polygon_zones import build_polygon_zone, save_zones_yaml
 from upper_machine.obstacle import (
     ObstacleDetectorConfig,
+    build_homography_from_ipm_json,
     build_perspective_homography,
     detect_black_obstacles,
+    draw_topdown_zones,
     load_zone_mask_from_yaml,
+    load_zones_from_yaml,
 )
 from upper_machine.yaml_config import load_yaml_file
 
@@ -80,6 +83,52 @@ class TestObstacleDetector(unittest.TestCase):
             mask_out = load_zone_mask_from_yaml(out_yaml, self.td_w, self.td_h)
             filtered, _, _ = detect_black_obstacles(im74, self.cfg, self.homography, mask_out)
             self.assertEqual(len(filtered), 0)
+
+    def test_two_black_obstacles_real_time_zone_lookup_with_track_zones(self):
+        calib_path = ROOT_DIR / "ipm_calibration.json"
+        zones_path = ROOT_DIR / "track_zones.yaml"
+        if not (calib_path.exists() and zones_path.exists()):
+            self.skipTest("ipm_calibration.json or track_zones.yaml not present")
+
+        # Test both native 2000x1502 calibration size and scaled 640x480 camera size
+        for fw, fh in ((2000, 1502), (640, 480)):
+            homog, (td_w, td_h) = build_homography_from_ipm_json(calib_path, (fw, fh))
+            self.assertEqual((td_w, td_h), (1200, 1000))
+            zones = load_zones_from_yaml(zones_path, (td_w, td_h))
+            self.assertEqual(len(zones), 13)
+
+            # Place 2 synthetic black cylindrical obstacles whose bases project into zone_5 and zone_10
+            h_inv = np.linalg.inv(homog)
+            td_targets = np.float32([[[678.0, 207.0]], [[694.0, 613.0]]])  # centroids of zone_5 & zone_10
+            cam_bases = cv2.perspectiveTransform(td_targets, h_inv).reshape(-1, 2)
+
+            frame = np.full((fh, fw, 3), 210, dtype=np.uint8)
+            sx = fw / 640.0
+            sy = fh / 480.0
+            cyl_w = max(14, int(round(24 * sx)))
+            cyl_h = max(36, int(round(68 * sy)))
+            for bx, by in cam_bases:
+                x1 = int(round(bx - cyl_w / 2))
+                y2 = int(round(by))
+                y1 = max(0, y2 - cyl_h)
+                cv2.rectangle(frame, (x1, y1), (x1 + cyl_w, y2), (10, 10, 10), -1)
+
+            cfg = ObstacleDetectorConfig.from_dict(self.yaml_data)
+            cfg.flip_180 = False
+            cfg.roi_y_min = 0
+            cfg.roi_left_x_max = 0
+            cfg.roi_left_y_min = 0
+
+            obs, upright, _ = detect_black_obstacles(
+                frame, cfg, homog, zones=zones, max_obstacles=2
+            )
+            self.assertEqual(len(obs), 2, msg=f"Expected 2 obstacles at {fw}x{fh}, got {len(obs)}")
+            found_zones = {o.zone_name for o in obs}
+            self.assertEqual(found_zones, {"zone_5", "zone_10"})
+
+            bev = cv2.warpPerspective(upright, homog, (td_w, td_h))
+            vis_bev = draw_topdown_zones(bev, zones, obs)
+            self.assertEqual(vis_bev.shape, (td_h, td_w, 3))
 
 
 if __name__ == "__main__":

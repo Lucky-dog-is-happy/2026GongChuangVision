@@ -43,15 +43,21 @@ from .display import draw_blocks, draw_rings, draw_status, draw_task_code
 from .obstacle import (
     ObstacleDetectorConfig,
     ObstacleInfo,
+    ZonePolygon,
+    apply_ipm_obstacle_overrides,
+    build_homography_from_ipm_json,
     build_perspective_homography,
     detect_black_obstacles,
     draw_obstacles,
+    load_zones_from_yaml,
 )
 from .qr_code import init_qr_detector, parse_task_code
 from .serial_comm import (
     MAX_TASK_RX_PER_BOOT,
     MODE_BLOCK,
     MODE_RING,
+    OBSTACLE_ZONE_MAX,
+    OBSTACLE_ZONE_MIN,
     QR_CAM_MODE_OBSTACLE,
     QR_CAM_MODE_QR,
     SerialSender,
@@ -153,6 +159,10 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
                         help="Initial detection mode (lower board overrides via serial)")
     parser.add_argument("--qr-cam-mode", choices=["qr", "obstacle"], default="qr",
                         help="Initial qr-camera mode: qr (0) or obstacle (1) (lower board overrides via 0x08)")
+    parser.add_argument("--calib", type=str, default=None,
+                        help="Optional ipm_calibration.json path for obstacle top-down projection")
+    parser.add_argument("--zones", type=str, default=None,
+                        help="Optional polygon_zones.py YAML (e.g. track_zones.yaml) for obstacle zone lookup")
 
     # Block detection params
     parser.add_argument("--block-min-radius", type=int, default=20)
@@ -276,7 +286,26 @@ def main(argv: list[str] | None = None):
     # ── Digit classifier & Obstacle detector config ──────────────────────────
     digit_classifier = DigitClassifier()
     obs_cfg = ObstacleDetectorConfig.from_dict(yaml_cfg)
-    obs_homography, _ = build_perspective_homography(yaml_cfg)
+    root_dir = Path(__file__).resolve().parent.parent
+    calib_file = Path(args.calib) if args.calib else None
+    zones_file = Path(args.zones) if args.zones else None
+    if calib_file is None and zones_file is not None and zones_file.exists():
+        z_data = load_yaml_file(zones_file)
+        zw, zh = int(z_data.get("image_width", 0)), int(z_data.get("image_height", 0))
+        persp_cfg = (yaml_cfg or {}).get("perspective", {}) or {}
+        pw, ph = int(persp_cfg.get("out_width", 0)), int(persp_cfg.get("out_height", 0))
+        default_ipm = root_dir / "ipm_calibration.json"
+        if (zw, zh) != (pw, ph) and default_ipm.exists():
+            calib_file = default_ipm
+
+    if calib_file is not None and calib_file.exists():
+        apply_ipm_obstacle_overrides(obs_cfg, calib_file)
+        obs_homography, (td_w, td_h) = build_homography_from_ipm_json(calib_file, (args.width, args.height))
+    else:
+        obs_homography, (td_w, td_h) = build_perspective_homography(yaml_cfg)
+    obs_zones: list[ZonePolygon] = (
+        load_zones_from_yaml(zones_file, (td_w, td_h)) if (zones_file is not None and zones_file.exists()) else []
+    )
 
     # ── Windows & Display Setup ───────────────────────────────────────────────
     WIN_QR = "QR / Obstacle Camera (ESC=quit, o=qr/obs, m=block/ring)"
@@ -428,10 +457,15 @@ def main(argv: list[str] | None = None):
                 consecutive_qr_fails = 0
                 if qr_cam_mode == QR_CAM_MODE_OBSTACLE:
                     obstacles, display_qr, _ = detect_black_obstacles(
-                        frame_qr, obs_cfg, obs_homography
+                        frame_qr, obs_cfg, obs_homography,
+                        zones=obs_zones, max_obstacles=2 if obs_zones else None,
                     )
                     draw_obstacles(display_qr, obstacles)
-                    draw_status(display_qr, f"QR-Cam: OBSTACLE | Found: {len(obstacles)}")
+                    zone_summary = (
+                        " | ".join(f"#{i}:{o.zone_name or 'outside'}" for i, o in enumerate(obstacles, 1))
+                        if obs_zones and obstacles else f"Found: {len(obstacles)}"
+                    )
+                    draw_status(display_qr, f"QR-Cam: OBSTACLE | {zone_summary}")
                 else:
                     obstacles = []
                     display_qr = frame_qr.copy()
@@ -589,9 +623,14 @@ def main(argv: list[str] | None = None):
                     else:
                         print("[Vision BLOCK] 0 block(s): none")
             if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
+                if sender and obs_zones:
+                    for o in obstacles:
+                        if o.zone_id is not None and OBSTACLE_ZONE_MIN <= o.zone_id <= OBSTACLE_ZONE_MAX:
+                            sender.send_obstacle_zone(o.zone_id)
                 if obstacles:
                     obs_desc = ", ".join(
-                        f"W={o.width} H={o.height} A={o.area:.0f} Base=({o.base_x},{o.base_y})"
+                        (f"[{o.zone_name or 'outside'}] " if obs_zones else "")
+                        + f"W={o.width} H={o.height} A={o.area:.0f} Base=({o.base_x},{o.base_y})"
                         + (f" TD=({o.topdown_xy[0]:.0f},{o.topdown_xy[1]:.0f})" if o.topdown_xy else "")
                         for o in obstacles
                     )
@@ -636,6 +675,10 @@ def main(argv: list[str] | None = None):
                 else:
                     print("  [Vision BLOCK] No blocks detected in current frame.")
             if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
+                if sender and obs_zones:
+                    for o in obstacles:
+                        if o.zone_id is not None and OBSTACLE_ZONE_MIN <= o.zone_id <= OBSTACLE_ZONE_MAX:
+                            sender.send_obstacle_zone(o.zone_id)
                 if obstacles:
                     print(f"[Current Detections: {len(obstacles)} Obstacle(s)]")
                     for idx, o in enumerate(obstacles, start=1):
