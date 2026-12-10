@@ -25,6 +25,10 @@ os.environ["OPENCV_LOG_LEVEL"] = "SILENT"
 import cv2
 import numpy as np
 
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
 from upper_machine.config import RingInfo
 from upper_machine.detection import detect_rings
 from upper_machine.digit import DigitClassifier

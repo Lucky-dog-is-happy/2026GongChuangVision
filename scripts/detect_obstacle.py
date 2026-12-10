@@ -26,7 +26,7 @@ os.environ["QT_LOGGING_RULES"] = "qt.qpa.fonts.warning=false"
 import cv2
 import numpy as np
 
-ROOT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
 from upper_machine.obstacle import (

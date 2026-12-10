@@ -1,28 +1,42 @@
-"""Main loop: argument parsing + state machine.
+"""上位机主程序：命令行与 YAML 配置解析 + 双目多模式状态机主循环。
 
-State machine flow
-──────────────────
-PHASE 1  QR scanning (qr_active=True, when not --no-qr)
-  - cam_qr (default: 0) scans for task code (3 consecutive matches to confirm)
-  - cam_block (default: /dev/video20) detects blocks simultaneously in MODE_BLOCK
-  - On QR confirmed:
-      • send_task_code() immediately
-      • record qr_send_until = now + qr_send_duration
-      • close QR camera → PHASE 2
+状态机流转说明
+──────────────
+PHASE 1  二维码扫描阶段（qr_active=True 且 qr_cam_mode==QR_CAM_MODE_QR）
+  - QR 摄像头（默认由 config.yaml 指定）扫描任务码，连续 3 帧一致才确认；
+  - 块摄像头（默认 /dev/video0 或 config.yaml 指定）同步在 MODE_BLOCK 下检测物块；
+  - 一旦 QR 确认（或收到下位机 0x07 任务码）：
+      • 立即调用 `send_task_code()` 上报一次；
+      • 设定广播截止时间戳 `qr_send_until = now + qr_send_duration`；
+      • 置 `qr_confirmed = True` 停止识别（摄像头画面常显不关闭）。
 
-PHASE 2  Task-code timed broadcast + block detection
-  - Every qr_send_interval (default: 0.1s): send_task_code() while now < qr_send_until (default: 5.0s)
-  - After qr_send_until passes: task-code serial sending stops permanently → PHASE 3
+PHASE 2  任务码定时广播 + 物块/障碍物持续检测
+  - 在 `now < qr_send_until` 期间每隔 `qr_send_interval`（默认 0.1s）重发一次任务码；
+  - 超时后停止任务码发送，维持常态化目标检测与串口心跳上报。
 
-PHASE 3  Block detection (MODE_BLOCK)
-  - Continuously send_blocks()
-  - Lower board sends MSG_MODE_CMD(MODE_RING=1) → PHASE 4
+PHASE 3  物块检测模式（MODE_BLOCK = 0）
+  - 定期通过 `send_blocks()` 上报最多 3 个物块（无物块时发 count=0 保心跳）；
+  - 收到下位机 `MSG_MODE_CMD(MODE_RING=1)` 或按键 `m` 时切换至圆环模式。
 
-PHASE 4  Black Ring detection (MODE_RING)
-  - Continuously detect & send black rings
-  - Lower board sends MSG_MODE_CMD(MODE_BLOCK=0) → back to PHASE 3
+PHASE 4  黑色圆环与数字检测模式（MODE_RING = 1）
+  - 定期识别环内数字 1/2/3 并通过 `send_rings()` 上报；
+  - 收到下位机 `MSG_MODE_CMD(MODE_BLOCK=0)` 或按键 `m` 时切回物块模式。
+
+QR 摄像头扩展模式（MSG_QR_CAM_MODE_CMD = 0x08）
+  - 收到 0x08(1) 或按 `o` 键时，QR 摄像头切换为黑色圆柱障碍物检测模式，
+    结合 `ipm_calibration.json` 与 `track_zones.yaml` 计算俯视分区并上报 0x09。
+
+使用示例:
+    >>> from upper_machine.main import build_parser, parse_camera_src
+    >>> parse_camera_src("0"), parse_camera_src("/dev/video20")
+    (0, '/dev/video20')
+    >>> parser = build_parser()
+    >>> args = parser.parse_args(["--no-serial", "--no-qr", "--no-display"])
+    >>> # 在终端运行完整系统：
+    >>> # uv run python run_upper.py --calib ipm_calibration.json --zones track_zones.yaml
 """
 
+# ── 标准库与环境变量初始化（关闭多余 Qt/OpenCV 日志，强制 X11 后端） ──────────
 import argparse
 import os
 from pathlib import Path
@@ -35,6 +49,7 @@ os.environ["QT_LOGGING_RULES"] = "qt.qpa.fonts.warning=false"
 
 import cv2
 
+# ── 包内功能模块导入 ──────────────────────────────────────────────────────────
 from .camera import ThreadedCamera
 from .config import TaskCode
 from .detection import detect_blocks, detect_rings
@@ -66,11 +81,19 @@ from .serial_comm import (
 from .status_display import TaskDisplay
 from .yaml_config import load_yaml_file
 
+# DEFAULT_CONFIG_PATH: 仓库根目录默认 config.yaml 路径
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
 
 
 def parse_camera_src(val: str) -> int | str:
-    """Parse camera argument: return integer if purely digits, else device path string."""
+    """解析摄像头参数：纯数字字符串转为整数索引（如 '0' -> 0），否则保留设备路径字符串。
+
+    参数:
+        val (str): 摄像头标识字符串（如 '0' 或 '/dev/video20'）。
+
+    返回值:
+        int | str: 适用于 `cv2.VideoCapture()` 的设备索引或设备路径。
+    """
     val = str(val).strip()
     if val.isdigit():
         return int(val)
@@ -78,7 +101,14 @@ def parse_camera_src(val: str) -> int | str:
 
 
 def _yaml_defaults(cfg: dict) -> dict:
-    """Map config.yaml sections onto argparse destination names."""
+    """将 `config.yaml` 各分节字段扁平映射为 `argparse` 参数目标名（dest）的默认值字典。
+
+    参数:
+        cfg (dict): 从 YAML 文件加载的配置字典。
+
+    返回值:
+        dict: 过滤掉 None 值后的 `{arg_dest: value}` 默认值映射表。
+    """
     if not cfg:
         return {}
     cam = cfg.get("camera", {}) or {}
@@ -121,13 +151,22 @@ def _yaml_defaults(cfg: dict) -> dict:
 
 
 def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) -> argparse.ArgumentParser:
+    """构建上位机 CLI 参数解析器，并用 `yaml_cfg` 覆盖硬编码默认参数（命令行参数优先级最高）。
+
+    参数:
+        yaml_cfg (dict | None): 预先加载的 YAML 配置字典。
+        config_path (Path | None): 配置文件路径，用于显示在 `--config` 默认值中。
+
+    返回值:
+        argparse.ArgumentParser: 配置完成的命令行参数解析器。
+    """
     parser = argparse.ArgumentParser(description="Upper machine: QR + color block/black-ring detector")
 
     parser.add_argument("--config", type=str,
                         default=str(config_path or DEFAULT_CONFIG_PATH),
                         help="Path to YAML config file (default: config.yaml)")
 
-    # Camera defaults: QR=0, Block=/dev/video0
+    # ── 摄像头设备与分辨率参数 ──
     parser.add_argument("--qr-camera", type=str, default="4",
                         help="Camera index or path for QR scanning (default '0')")
     parser.add_argument("--block-camera", type=str, default="/dev/video0",
@@ -137,7 +176,7 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
     parser.add_argument("--width", type=int, default=640, help="Frame width")
     parser.add_argument("--height", type=int, default=480, help="Frame height")
 
-    # Serial defaults: /dev/ttyS1, enabled by default
+    # ── 串口通信参数 ──
     parser.add_argument("--serial-port", type=str, default="/dev/ttyS1",
                         help="Serial port (default '/dev/ttyS1')")
     parser.add_argument("--baudrate", type=int, default=115200)
@@ -147,14 +186,14 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
     parser.add_argument("--send-interval", type=float, default=0.5,
                         help="Seconds between serial sends (default 0.5)")
 
-    # QR send duration and interval
+    # ── 任务码广播节奏参数 ──
     parser.add_argument("--qr-send-interval", type=float, default=0.1,
                         help="Seconds between task-code serial sends during broadcast (default 0.1)")
     parser.add_argument("--qr-send-duration", type=float, default=5.0,
                         help="Seconds to keep sending task-code after QR confirmed (default 5.0). "
                              "Set 0 to send only once immediately.")
 
-    # Initial mode
+    # ── 初始工作模式与障碍物标定/分区文件 ──
     parser.add_argument("--mode", choices=["block", "ring"], default="block",
                         help="Initial detection mode (lower board overrides via serial)")
     parser.add_argument("--qr-cam-mode", choices=["qr", "obstacle"], default="qr",
@@ -164,14 +203,14 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
     parser.add_argument("--zones", type=str, default=None,
                         help="Optional polygon_zones.py YAML (e.g. track_zones.yaml) for obstacle zone lookup")
 
-    # Block detection params
+    # ── 物块检测参数 ──
     parser.add_argument("--block-min-radius", type=int, default=20)
     parser.add_argument("--block-max-radius", type=int, default=150)
     parser.add_argument("--block-min-circularity", type=float, default=0.55)
     parser.add_argument("--block-min-fill", type=float, default=0.54)
     parser.add_argument("--block-min-aspect", type=float, default=0.60)
 
-    # Black Ring detection params
+    # ── 黑色圆环与数字检测参数 ──
     parser.add_argument("--ring-min-radius", type=int, default=25,
                         help="Min ring radius (px, default 25, supports elevated distant camera)")
     parser.add_argument("--ring-max-radius", type=int, default=220)
@@ -182,12 +221,13 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
     parser.add_argument("--digit-min-conf", type=float, default=0.55,
                         help="Min confidence threshold for digit recognition (default: 0.55)")
 
+    # ── 图像翻转参数 ──
     parser.add_argument("--flip-h", action="store_true",
                         help="Horizontally flip camera frame (for mirrored cameras)")
     parser.add_argument("--flip-v", action="store_true",
                         help="Vertically flip camera frame (for inverted mounting)")
 
-    # Full-screen Status Display (Enabled by default)
+    # ── 全屏状态显示面板开关 ──
     parser.add_argument("--no-display", action="store_true",
                         help="Disable full-screen task code & gripper status display (enabled by default)")
     parser.add_argument("--no-fullscreen", action="store_true",
@@ -203,6 +243,12 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
 
 
 def main(argv: list[str] | None = None):
+    """上位机程序主入口：解析配置、初始化硬件、执行视觉检测与串口交互主循环。
+
+    参数:
+        argv (list[str] | None): 可选命令行参数列表（用于单测注入）；None 时读取 `sys.argv`。
+    """
+    # ── 1. 预解析 `--config` 路径并加载 YAML 默认配置 ─────────────────────────
     pre = argparse.ArgumentParser(add_help=False)
     pre.add_argument("--config", type=str, default=None)
     pre_args, _ = pre.parse_known_args(argv)
@@ -225,7 +271,7 @@ def main(argv: list[str] | None = None):
     if yaml_cfg:
         print(f"Loaded config: {cfg_path}")
 
-    # ── List ports and exit ──────────────────────────────────────────────────
+    # ── 2. 若指定 `--list-ports` 则打印系统串口列表并退出 ──────────────────────
     if args.list_ports:
         try:
             import serial.tools.list_ports
@@ -239,14 +285,14 @@ def main(argv: list[str] | None = None):
             print("  (none found)")
         return
 
-    # Parse camera device specifiers (int or path string)
+    # 解析摄像头设备标识（整数索引或 /dev/video* 路径）
     qr_cam_src = parse_camera_src(args.qr_camera)
     block_cam_src = parse_camera_src(args.block_camera)
 
-    # ── QR camera setup ──────────────────────────────────────────────────────
-    qr_detector = None
-    cam_qr: ThreadedCamera | None = None
-    qr_active = False
+    # ── 3. 初始化 QR / 障碍物摄像头（避免与块摄像头设备号冲突） ────────────────
+    qr_detector = None              # WeChat 二维码检测器实例
+    cam_qr: ThreadedCamera | None = None  # QR 摄像头线程读取器
+    qr_active = False               # QR 摄像头是否成功打开并处于工作态
 
     if not args.no_qr:
         if qr_cam_src == block_cam_src:
@@ -264,7 +310,7 @@ def main(argv: list[str] | None = None):
     else:
         print("QR scan disabled (single-camera mode: serial + block camera only).")
 
-    # ── Block camera setup ───────────────────────────────────────────────────
+    # ── 4. 初始化物料/圆环主摄像头 ─────────────────────────────────────────────
     cam_block = ThreadedCamera(block_cam_src, args.width, args.height)
     if not cam_block.start():
         print(f"[ERROR] Cannot open block camera {block_cam_src}", file=sys.stderr)
@@ -275,7 +321,7 @@ def main(argv: list[str] | None = None):
     qr_info_str = f"{qr_cam_src} (active)" if qr_active else "disabled"
     print(f"Cameras: QR={qr_info_str} | Block={block_cam_src}")
 
-    # ── Serial setup (default: /dev/ttyUSB0) ──────────────────────────────────
+    # ── 5. 初始化 RDLC 串口通信 ────────────────────────────────────────────────
     sender: SerialSender | None = None
     if not args.no_serial and args.serial_port:
         sender = SerialSender(args.serial_port, args.baudrate)
@@ -283,12 +329,13 @@ def main(argv: list[str] | None = None):
     else:
         print("Serial disabled.")
 
-    # ── Digit classifier & Obstacle detector config ──────────────────────────
+    # ── 6. 初始化数字分类器、障碍物检测配置、IPM 俯视矩阵与赛道多边形分区 ──────
     digit_classifier = DigitClassifier()
     obs_cfg = ObstacleDetectorConfig.from_dict(yaml_cfg)
     root_dir = Path(__file__).resolve().parent.parent
     calib_file = Path(args.calib) if args.calib else None
     zones_file = Path(args.zones) if args.zones else None
+    # 自动匹配：若只传了 --zones 而未传 --calib，且分区图尺寸与 config.yaml 不匹配，则自动选用根目录 ipm_calibration.json
     if calib_file is None and zones_file is not None and zones_file.exists():
         z_data = load_yaml_file(zones_file)
         zw, zh = int(z_data.get("image_width", 0)), int(z_data.get("image_height", 0))
@@ -307,7 +354,7 @@ def main(argv: list[str] | None = None):
         load_zones_from_yaml(zones_file, (td_w, td_h)) if (zones_file is not None and zones_file.exists()) else []
     )
 
-    # ── Windows & Display Setup ───────────────────────────────────────────────
+    # ── 7. 创建 OpenCV 预览窗口与全屏任务状态监视器 ────────────────────────────
     WIN_QR = "QR / Obstacle Camera (ESC=quit, o=qr/obs, m=block/ring)"
     WIN_BLOCK = "Block/Ring Camera (ESC=quit, m=toggle mode, p=print)"
     WIN_DISPLAY = "Task & Gripper Status Monitor"
@@ -319,7 +366,7 @@ def main(argv: list[str] | None = None):
     task_display: TaskDisplay | None = None
     if not args.no_display:
         task_display = TaskDisplay(fullscreen=not args.no_fullscreen, window_name=WIN_DISPLAY)
-        # Requirement: Before QR is detected, do not display numbers
+        # 约定：未识别到任务码前显示占位符 "---"
         task_display.set_task_code(None)
         cv2.namedWindow(WIN_DISPLAY, cv2.WINDOW_NORMAL)
         if not args.no_fullscreen:
@@ -330,29 +377,30 @@ def main(argv: list[str] | None = None):
     else:
         print("Status Display: DISABLED (--no-display)")
 
-    # ── State ────────────────────────────────────────────────────────────────
-    last_task_code = TaskCode()
-    qr_candidate = ""
-    qr_match_count = 0
-    qr_send_until = 0.0          # timestamp after which task-code sending stops
-    last_qr_send_time = 0.0      # timestamp of last task-code broadcast
-    task_code_sent = False
+    # ── 8. 初始化状态机运行时变量 ─────────────────────────────────────────────
+    last_task_code = TaskCode()   # 当前生效的任务码对象
+    qr_candidate = ""             # 连续帧防抖候选任务码文本
+    qr_match_count = 0            # 同一候选文本连续命中帧数（满 3 帧确认）
+    qr_send_until = 0.0           # 任务码串口广播截止时间戳（秒）
+    last_qr_send_time = 0.0       # 上次广播任务码的时间戳（秒）
+    task_code_sent = False        # 是否已至少发送过一次任务码
 
-    last_send_time = 0.0
-    consecutive_block_fails = 0
-    consecutive_qr_fails = 0
-    qr_confirmed = False   # keep QR camera running & visible after confirmation
-    rx_task_limiter = TaskRxLimiter(MAX_TASK_RX_PER_BOOT)
-    rx_limit_warned = False
+    last_send_time = 0.0          # 上次发送物块/圆环/障碍物结果的时间戳
+    consecutive_block_fails = 0   # 块摄像头连续读帧失败计数器
+    consecutive_qr_fails = 0      # QR 摄像头连续读帧失败计数器
+    qr_confirmed = False          # 二维码是否已确认（确认后停止识别但保持画面常显）
+    rx_task_limiter = TaskRxLimiter(MAX_TASK_RX_PER_BOOT)  # 下位机 0x07 任务码限流锁
+    rx_limit_warned = False       # 是否已打印过 0x07 配额耗尽警告
     mode = MODE_RING if args.mode == "ring" else MODE_BLOCK
     qr_cam_mode = QR_CAM_MODE_OBSTACLE if args.qr_cam_mode == "obstacle" else QR_CAM_MODE_QR
-    obstacles: list[ObstacleInfo] = []
+    obstacles: list[ObstacleInfo] = []  # 当前帧检测到的黑色障碍物列表
 
     def trigger_qr_reset():
+        """复位二维码识别状态与下位机任务码锁定标志，恢复 QR 扫描（保持 0x07 总配额不重置）。"""
         nonlocal qr_active, last_task_code, qr_candidate, qr_match_count
         nonlocal qr_send_until, last_qr_send_time, task_code_sent, qr_confirmed
         nonlocal qr_cam_mode
-        # Reset both local QR state and lower-board (0x07) QR data/priority lock
+        # 同时清空本地任务码状态、切回 QR 识别模式并解除 0x07 活跃优先锁
         last_task_code = TaskCode()
         qr_candidate = ""
         qr_match_count = 0
@@ -383,12 +431,12 @@ def main(argv: list[str] | None = None):
           "ESC=quit  m=toggle mode  o=toggle qr/obstacle  p=print detections  r=reset QR")
 
     # ════════════════════════════════════════════════════════════════════════
-    #  MAIN LOOP
+    #  主视觉循环 (MAIN LOOP)
     # ════════════════════════════════════════════════════════════════════════
     while True:
         now = time.time()
 
-        # ── Poll lower-board commands (mode switch and gripper stats) ───────
+        # ── A. 非阻塞轮询下位机串口指令（模式切换、复位、任务码下发、夹爪统计） ──
         if sender:
             events = sender.poll_events()
             if events.new_mode is not None and events.new_mode != mode:
@@ -407,6 +455,7 @@ def main(argv: list[str] | None = None):
                 print("[RX] Received MSG_QR_RESET (0x06) from lower board. Resetting QR scanner.")
                 trigger_qr_reset()
 
+            # 处理 0x07 下位机任务码上报（优先级高于摄像头扫描，受单次开机 5 次限额约束）
             for raw_tc in events.task_codes:
                 accepted, tc, reason = rx_task_limiter.try_accept(raw_tc)
                 if accepted and tc is not None:
@@ -429,6 +478,7 @@ def main(argv: list[str] | None = None):
                     )
                     rx_limit_warned = True
 
+            # 同步更新全屏看板上的抓取/放置次数
             if task_display:
                 if events.set_pick is not None:
                     task_display.set_counts(pick=events.set_pick)
@@ -444,7 +494,7 @@ def main(argv: list[str] | None = None):
                     task_display.increment_place(events.place_delta)
                     print(f"[RX Gripper] Place {events.place_delta:+d} -> Total: {task_display.place_count}")
 
-        # ── PHASE 1 / 2: QR camera (QR scanning or black obstacle detection) ──
+        # ── B. QR 摄像头处理（二维码任务码识别 或 黑色圆柱障碍物检测） ──────────
         if qr_active and cam_qr:
             ret_qr, frame_qr = cam_qr.read()
             if not ret_qr or frame_qr is None:
@@ -456,6 +506,7 @@ def main(argv: list[str] | None = None):
             else:
                 consecutive_qr_fails = 0
                 if qr_cam_mode == QR_CAM_MODE_OBSTACLE:
+                    # 障碍物检测模式：启用 IPM 投影与区域查找（有分区配置时最多保留前 2 个大目标）
                     obstacles, display_qr, _ = detect_black_obstacles(
                         frame_qr, obs_cfg, obs_homography,
                         zones=obs_zones, max_obstacles=2 if obs_zones else None,
@@ -467,6 +518,7 @@ def main(argv: list[str] | None = None):
                     )
                     draw_status(display_qr, f"QR-Cam: OBSTACLE | {zone_summary}")
                 else:
+                    # 二维码识别模式：未确认且未被下位机 0x07 锁定时执行连续 3 帧一致防抖检测
                     obstacles = []
                     display_qr = frame_qr.copy()
                     if not qr_confirmed and not rx_task_limiter.active:
@@ -488,12 +540,12 @@ def main(argv: list[str] | None = None):
                                         if task_display:
                                             task_display.set_task_code(tc.raw)
                                         if sender:
-                                            sender.send_task_code(tc)  # immediate send
+                                            sender.send_task_code(tc)  # 确认后立即发出第一帧
                                         last_qr_send_time = now
                                         qr_send_until = now + args.qr_send_duration
                                         task_code_sent = True
                                         qr_confirmed = True
-                                        # Keep QR camera running so its window/stream stays live
+                                        # 保持 QR 摄像头常开常显，仅停止继续解码
                                         break
 
                                 pts = pt.astype(int).reshape((-1, 1, 2))
@@ -505,7 +557,7 @@ def main(argv: list[str] | None = None):
                     draw_task_code(display_qr, last_task_code)
                 cv2.imshow(WIN_QR, display_qr)
 
-        # ── Block / Ring camera ────────────────────────────────────────────
+        # ── C. 物料/圆环主摄像头读帧与视觉检测 ──────────────────────────────────
         ret_block, frame_block = cam_block.read()
         if not ret_block or frame_block is None:
             consecutive_block_fails += 1
@@ -516,7 +568,7 @@ def main(argv: list[str] | None = None):
             continue
         consecutive_block_fails = 0
 
-        # Optional hardware frame flips
+        # 可选硬件安装方向翻转矫正
         if args.flip_h and args.flip_v:
             frame_block = cv2.flip(frame_block, -1)
         elif args.flip_h:
@@ -530,6 +582,7 @@ def main(argv: list[str] | None = None):
         rings = []
 
         if mode == MODE_RING:
+            # 圆环检测 + 中心数字 1/2/3 分类
             rings = detect_rings(
                 frame_block, hsv,
                 min_radius=args.ring_min_radius,
@@ -545,6 +598,7 @@ def main(argv: list[str] | None = None):
             ring_desc = f" [{', '.join(target_ids)}]" if target_ids else ""
             status = f"Mode: RING (black){ring_desc} | Rings: {len(rings)}"
         else:
+            # 彩色物块检测（若任务码已确认，传入颜色集合作为深蓝/天蓝强先验）
             active_target_colors = (
                 set(last_task_code.batch1_colors + last_task_code.batch2_colors)
                 if last_task_code.valid else None
@@ -562,7 +616,7 @@ def main(argv: list[str] | None = None):
             draw_blocks(display_block, blocks)
             status = f"Mode: BLOCK | Blocks: {len(blocks)}"
 
-        # Serial status indicator
+        # 拼接底部状态栏（串口状态 + QR/广播/障碍物状态）
         if sender and sender.link:
             status += f" | Serial: {args.serial_port}"
         elif not args.no_serial:
@@ -570,7 +624,6 @@ def main(argv: list[str] | None = None):
         else:
             status += " | Serial: off"
 
-        # QR / task-code / obstacle status indicator
         if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
             status += f" | QR-Cam: OBSTACLE ({len(obstacles)})"
         elif qr_active and not qr_confirmed:
@@ -586,26 +639,26 @@ def main(argv: list[str] | None = None):
         draw_status(display_block, status)
         cv2.imshow(WIN_BLOCK, display_block)
 
+        # 刷新全屏任务与夹爪状态面板
         if task_display:
             disp_frame = task_display.render_frame()
             cv2.imshow(WIN_DISPLAY, disp_frame)
 
-        # ── Periodic task-code broadcast (e.g. 0.1s interval while within 5.0s window) ──
+        # ── D. 周期性广播任务码（广播窗口期内按 qr_send_interval 定时重发） ────
         if sender and last_task_code.valid and now < qr_send_until:
             if now - last_qr_send_time >= args.qr_send_interval:
                 sender.send_task_code(last_task_code)
                 last_qr_send_time = now
 
-        # ── Periodic send or console log (rate-limited by send_interval) ────
+        # ── E. 周期性串口上报检测结果（或无串口模式下打印终端日志） ─────────────
         if now - last_send_time >= args.send_interval:
             if sender:
-                # Always send periodic detection status (count=0 acts as heartbeat/clear frame)
+                # 即使无目标也固定发送 count=0 帧，充当心跳并清空下位机旧缓存
                 if mode == MODE_RING:
                     sender.send_rings(rings)
                 else:
                     sender.send_blocks(blocks)
             else:
-                # No-serial mode: print live detections to terminal
                 if mode == MODE_RING:
                     if rings:
                         desc_list = [
@@ -622,6 +675,7 @@ def main(argv: list[str] | None = None):
                         print(f"[Vision BLOCK] {len(blocks)} block(s): {', '.join(desc_list)}")
                     else:
                         print("[Vision BLOCK] 0 block(s): none")
+            # 若 QR 摄像头处于障碍物模式，同步上报分区 0x09 并打印障碍物详情
             if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
                 if sender and obs_zones:
                     for o in obstacles:
@@ -639,14 +693,14 @@ def main(argv: list[str] | None = None):
                     print("[Vision OBSTACLE] 0 obstacle(s): none")
             last_send_time = now
 
-        # ── Keyboard ─────────────────────────────────────────────────────────
+        # ── F. 键盘交互调试快捷键处理 ──────────────────────────────────────────
         key = cv2.waitKey(1) & 0xFF
-        if key == 27:          # ESC
+        if key == 27:          # ESC 退出主循环
             break
-        elif key == ord("m"):  # toggle mode manually
+        elif key == ord("m"):  # 手动切换物块 / 圆环检测模式
             mode = MODE_BLOCK if mode == MODE_RING else MODE_RING
             print(f"[key] Mode -> {'RING' if mode == MODE_RING else 'BLOCK'}")
-        elif key == ord("o"):  # toggle qr-camera mode manually (QR / OBSTACLE)
+        elif key == ord("o"):  # 手动切换 QR 摄像头模式（QR / 障碍物）
             qr_cam_mode = (
                 QR_CAM_MODE_QR if qr_cam_mode == QR_CAM_MODE_OBSTACLE else QR_CAM_MODE_OBSTACLE
             )
@@ -655,10 +709,10 @@ def main(argv: list[str] | None = None):
                 f"[key] QR Cam Mode -> "
                 f"{'OBSTACLE' if qr_cam_mode == QR_CAM_MODE_OBSTACLE else 'QR'}"
             )
-        elif key == ord("r"):  # manual reset QR code scanning
+        elif key == ord("r"):  # 手动触发二维码状态复位
             print("[key] Manual QR reset triggered.")
             trigger_qr_reset()
-        elif key == ord("p"):  # print current detections
+        elif key == ord("p"):  # 立即向终端打印当前帧全部检测结果
             if mode == MODE_RING:
                 if rings:
                     print(f"[Current Detections: {len(rings)} Ring(s)]")
@@ -690,23 +744,23 @@ def main(argv: list[str] | None = None):
                               f"base=({o.base_x},{o.base_y}){td_str}")
                 else:
                     print("  [Vision OBSTACLE] No obstacles detected in current frame.")
-        elif key in (ord("1"), ord("+"), ord("=")):
+        elif key in (ord("1"), ord("+"), ord("=")):  # 抓取计数 +1
             if task_display:
                 task_display.increment_pick(1)
                 print(f"[Key] Pick +1 -> Total: {task_display.pick_count}")
-        elif key in (ord("2"), ord("]")):
+        elif key in (ord("2"), ord("]")):            # 放置计数 +1
             if task_display:
                 task_display.increment_place(1)
                 print(f"[Key] Place +1 -> Total: {task_display.place_count}")
-        elif key in (ord("3"), ord("-"), ord("_")):
+        elif key in (ord("3"), ord("-"), ord("_")):  # 抓取计数 -1
             if task_display:
                 task_display.increment_pick(-1)
                 print(f"[Key] Pick -1 -> Total: {task_display.pick_count}")
-        elif key in (ord("4"), ord("[")):
+        elif key in (ord("4"), ord("[")):            # 放置计数 -1
             if task_display:
                 task_display.increment_place(-1)
                 print(f"[Key] Place -1 -> Total: {task_display.place_count}")
-        elif key == ord("f"):
+        elif key == ord("f"):                        # 切换全屏/窗口化状态监视器
             if task_display:
                 task_display.fullscreen = not task_display.fullscreen
                 prop = cv2.WINDOW_FULLSCREEN if task_display.fullscreen else cv2.WINDOW_NORMAL
@@ -715,7 +769,7 @@ def main(argv: list[str] | None = None):
                     cv2.resizeWindow(WIN_DISPLAY, 1280, 720)
                 print(f"[Key] Display Fullscreen -> {task_display.fullscreen}")
 
-    # ── Cleanup ──────────────────────────────────────────────────────────────
+    # ── 9. 退出清理：关闭串口、停止摄像头线程并销毁所有 OpenCV 窗口 ────────────
     if sender:
         sender.close()
     if cam_qr and qr_active:

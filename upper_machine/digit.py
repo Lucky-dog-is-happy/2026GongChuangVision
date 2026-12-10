@@ -1,17 +1,25 @@
-"""Digit (1, 2, 3) classification and ring-digit association module.
+"""圆环中心数字（1、2、3）分类识别与全局无冲突分配模块。
 
-Features:
-  - Concentric target adaptation: extracts core digit region (inner_ratio=0.42)
-    to completely avoid the inner concentric ring border.
-  - Multi-orientation dual evaluation (0 deg & 180 deg) to support both forward
-    and opposite-side robot viewing angles, plus horizontal mirroring.
-  - Robust topological separation between 2 and 3:
-      • Lower-mid (Y 65%~82%) horizontal centroid:
-          - Digit 2 is heavily on the left (X_cg <= 0.40) due to diagonal stroke.
-          - Digit 3 is heavily on the right (X_cg >= 0.60) due to lower curve hollow.
-      • Digit 1: slender vertical stroke (aspect >= 1.75).
-  - Multi-font normalized template matching fused with topological scores.
-  - Global mutual exclusion assignment: uniquely maps detected rings to digits 1, 2, 3.
+功能特性:
+  - 同心圆靶标适配：仅截取核心区域 (`inner_ratio=0.42`)，彻底避开内层同心黑环边框干扰；
+  - 360° 全方向与镜像鲁棒性：支持 0°、180°、顺/逆时针 90° 及水平镜像共 5 个视角评估；
+  - 数字 2 与 3 高鲁棒拓扑分离：
+      • 中腰横梁跨度（Y 40%~60%）：区分细长立柱 1 与宽中腰 3；
+      • 左侧双凹槽拓扑（上/下缩进量）：区分 3（双凹槽）与 2（平直左下底座）；
+      • 中下部水平质心（Y 65%~82%）：2 偏左 (`X_cg <= 0.38`)，3 偏右 (`X_cg >= 0.60`)；
+  - 赛场同源黄金模板 + 多系统/OpenCV 字体归一化相关匹配；
+  - 全局排列互斥分配 (`match_rings_to_digits`)：确保多个圆环之间数字 1、2、3 绝不重复冲突，并附死区保护。
+
+使用示例:
+    >>> import cv2
+    >>> from upper_machine.digit import DigitClassifier, extract_digit_scores_from_ring, match_rings_to_digits
+    >>> clf = DigitClassifier()
+    >>> # frame = cv2.imread("raw_images/digits_31.jpeg")
+    >>> # s1 = extract_digit_scores_from_ring(frame, cx=200, cy=200, radius=60, classifier=clf)
+    >>> # s2 = extract_digit_scores_from_ring(frame, cx=380, cy=205, radius=58, classifier=clf)
+    >>> # ids = match_rings_to_digits([s1, s2], min_confidence=0.55)
+    >>> match_rings_to_digits([{1: 0.9, 2: 0.2, 3: 0.1}, {1: 0.3, 2: 0.85, 3: 0.2}])
+    [1, 2]
 """
 
 import os
@@ -21,13 +29,22 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+# NORM_SIZE: 模板匹配与拓扑分析统一缩放到的方形画布边长（32x32 像素）
 NORM_SIZE = 32
 
 
 @dataclass
 class DigitMatch:
+    """单个候选数字区域匹配结果的数据结构。
+
+    属性说明:
+        digit (int): 识别出的数字（1、2 或 3）。
+        confidence (float): 综合置信度得分（0.0 ~ 1.0）。
+        cx, cy (int): 数字区域中心坐标。
+        w, h (int): 数字裁剪框宽高。
+    """
     digit: int           # 1, 2, 3
-    confidence: float   # 0.0 ~ 1.0
+    confidence: float    # 0.0 ~ 1.0
     cx: int
     cy: int
     w: int
@@ -35,7 +52,15 @@ class DigitMatch:
 
 
 def _render_digit_with_cv2(digit: int, size: int = 80) -> np.ndarray:
-    """Fallback generator for reference digit using OpenCV Hershey fonts."""
+    """使用 OpenCV Hershey 字体生成指定数字的降级参考灰度图（辅助/备用函数）。
+
+    参数:
+        digit (int): 待渲染数字（1/2/3）。
+        size (int): 正方形输出画布边长（像素），默认 80。
+
+    返回值:
+        np.ndarray: 黑底白字的单通道 uint8 图像。
+    """
     img = np.zeros((size, size), dtype=np.uint8)
     text = str(digit)
     font_scale = 2.0
@@ -47,8 +72,8 @@ def _render_digit_with_cv2(digit: int, size: int = 80) -> np.ndarray:
     return img
 
 
-# ── Golden exemplar templates extracted from high-fidelity contest images ──────────
-# Standard sans-serif contest font (Arial/Helvetica style) 32x32 packed into 128 bytes each
+# ── 从赛场高清靶标图提取的 32x32 黄金标准模板（位图打包为 128 字节十六进制串） ────
+# 对应标准无衬线竞赛印刷字体（Arial/Helvetica 风格），在模板池中权重最高。
 GOLDEN_TEMPLATES_HEX = {
     1: "000000000000000000000000000018000000f8000003f8000007b800000e3800000038000000380000003800000038000000380000003800000038000000380000003800000038000000380000003800000038000000380000003800000038000000380000003800000038000000380000003800000000000000000000000000",
     2: "00000000000000000000000000000000001ff00000703c0000601e0000400e0000000e0000000e0000000e0000000e0000001e0000001e0000003c00000078000000f0000001f0000003c000000f8000001f0000003e0000003c0000007800000070000000700000007fff00007fff00007fff00000000000000000000000000",
@@ -57,10 +82,23 @@ GOLDEN_TEMPLATES_HEX = {
 
 
 def make_square_aspect_preserved(crop: np.ndarray, target_size: int = NORM_SIZE, max_inner: int = 26) -> np.ndarray:
-    """Resize binary crop while strictly preserving aspect ratio, preventing slender digits from squashing."""
+    """严格保持原始宽高比，将二值字符裁剪图等比缩放并居中嵌入正方形画布。
+
+    功能说明:
+        避免直接暴力 resize(32, 32) 把细长的数字 '1' 横向拉胖成类似 '2'/'3' 的形状。
+
+    参数:
+        crop (np.ndarray): 输入紧凑二值字符图像（黑底白字）。
+        target_size (int): 输出正方形边长（像素），默认 32。
+        max_inner (int): 字符长边在画布内占用的最大像素，默认 26（四周留白）。
+
+    返回值:
+        np.ndarray: `target_size x target_size` 的 uint8 归一化模板/候选图像。
+    """
     h, w = crop.shape[:2]
     if h == 0 or w == 0:
         return np.zeros((target_size, target_size), dtype=np.uint8)
+    # 按最长边计算统一缩放倍率，保持长宽比不变
     scale = max_inner / float(max(h, w))
     nw = max(1, int(round(w * scale)))
     nh = max(1, int(round(h * scale)))
@@ -73,10 +111,22 @@ def make_square_aspect_preserved(crop: np.ndarray, target_size: int = NORM_SIZE,
 
 
 def create_digit_templates(size: int = NORM_SIZE) -> dict[int, list[np.ndarray]]:
-    """Generate normalized multi-font templates for 1, 2, 3 with aspect ratio preservation."""
+    """为数字 1、2、3 构建保持长宽比的多风格归一化模板库。
+
+    包含 3 类风格:
+        - Style 0: 解包自赛场实拍的黄金标准模板 (`GOLDEN_TEMPLATES_HEX`)；
+        - Style 1: 系统无衬线 TrueType 粗体字体渲染模板；
+        - Style 2: OpenCV 内置 SIMPLEX / DUPLEX 矢量字体模板。
+
+    参数:
+        size (int): 模板正方形尺寸，默认 32。
+
+    返回值:
+        dict[int, list[np.ndarray]]: `{1: [...], 2: [...], 3: [...]}` 模板字典。
+    """
     templates: dict[int, list[np.ndarray]] = {1: [], 2: [], 3: []}
 
-    # Style 0: High-fidelity Golden Exemplar from actual contest targets (highest priority)
+    # Style 0: 赛场实拍黄金模板（解包 128 字节 bitmask 到 32x32 矩阵）
     for digit in [1, 2, 3]:
         hex_data = GOLDEN_TEMPLATES_HEX.get(digit)
         if hex_data:
@@ -85,6 +135,7 @@ def create_digit_templates(size: int = NORM_SIZE) -> dict[int, list[np.ndarray]]
             golden_img = (unpacked * 255).astype(np.uint8)
             templates[digit].append(golden_img)
 
+    # Style 1: 查找系统 TrueType 字体并渲染裁切
     font_candidates = [
         "/usr/share/fonts/noto/NotoSans-Bold.ttf",
         "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
@@ -93,7 +144,6 @@ def create_digit_templates(size: int = NORM_SIZE) -> dict[int, list[np.ndarray]]
     font_path = next((p for p in font_candidates if os.path.exists(p)), None)
 
     for digit in [1, 2, 3]:
-        # Style 1: System font
         if font_path:
             try:
                 font = ImageFont.truetype(font_path, 52)
@@ -112,7 +162,7 @@ def create_digit_templates(size: int = NORM_SIZE) -> dict[int, list[np.ndarray]]
             except Exception:
                 pass
 
-        # Style 2: OpenCV standard vector font
+        # Style 2: OpenCV 标准矢量字体模板
         for font_face in [cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_DUPLEX]:
             canvas = np.zeros((80, 80), dtype=np.uint8)
             cv2.putText(canvas, str(digit), (20, 60), font_face, 1.8, 255, 4, cv2.LINE_AA)
@@ -127,20 +177,36 @@ def create_digit_templates(size: int = NORM_SIZE) -> dict[int, list[np.ndarray]]
 
 
 class DigitClassifier:
-    """Classifies binary candidate crop into 1, 2, or 3 using geometric topology + template correlation."""
+    """数字分类器：融合多字体模板相关性与几何拓扑先验，对二值字符图输出 1/2/3 置信度。"""
 
     def __init__(self):
+        """构造分类器并预生成 1/2/3 多风格归一化模板库。"""
+        # templates: 预加载的 {1: [...], 2: [...], 3: [...]} 模板字典
         self.templates = create_digit_templates(size=NORM_SIZE)
 
     def _evaluate_single_view(self, t: np.ndarray) -> dict[int, float]:
-        """Evaluate a binary crop in a specific orientation using multi-font normalized template matching and soft priors."""
+        """在单一旋转视角下评估二值字符图对数字 1、2、3 的得分。
+
+        评分流程:
+            1. 等比归一化后与多字体模板计算 `TM_CCOEFF_NORMED` 最大相关系数；
+            2. 宽高比加权（极细长倾向 1，扁宽抑制 1）；
+            3. 中腰横梁跨度（Y 40%~60%）区分 1 与 3；
+            4. 左侧上下双凹槽拓扑惩罚/增强，精确区分 2（平底）与 3（双弯）；
+            5. 中下部（Y 65%~82%）水平质心左右偏移辅助区分 2 与 3。
+
+        参数:
+            t (np.ndarray): 单一方向的紧凑二值字符裁片。
+
+        返回值:
+            dict[int, float]: 截断在 `[0.0, 1.0]` 之间的 `{1: score, 2: score, 3: score}`。
+        """
         th, tw = t.shape[:2]
         if th < 8 or tw < 3:
             return {1: 0.0, 2: 0.0, 3: 0.0}
 
         aspect = th / float(tw)
 
-        # 1. Multi-font aspect-preserved template matching correlation
+        # 1. 多字体保持宽高比归一化模板相关匹配
         norm = make_square_aspect_preserved(t, target_size=NORM_SIZE, max_inner=26)
 
         tpl_s = {}
@@ -151,9 +217,7 @@ class DigitClassifier:
                 s = max(s, float(res[0][0]))
             tpl_s[d] = max(0.0, s)
 
-        # 2. Strict Aspect Ratio separation between 1 and (2, 3)
-        # Digits 2 and 3 have aspect ratio around 1.35 ~ 1.75.
-        # Only truly slender strokes (aspect >= 1.95) should be favored as digit 1.
+        # 2. 严格高宽比分离数字 1 与 (2, 3)：数字 2/3 宽高比约 1.35~1.75，极瘦高 (>=1.95) 才倾斜给 1
         s_final = dict(tpl_s)
         if aspect >= 1.95:
             s_final[1] *= 1.25
@@ -162,12 +226,8 @@ class DigitClassifier:
         elif aspect <= 1.35:
             s_final[1] *= 0.40
 
-        # 3. Mid-Waist Beam Span Discrimination (Y 40% ~ 60%)
-        # Digit 3 has a prominent horizontal middle beam spanning >= 48% of total width.
-        # Digit 1 is a uniform vertical column strictly < 35% with no cross beam.
-        # 3. Mid-Waist Beam Span Discrimination (Y 40% ~ 60%)
-        # Digit 3 has a prominent horizontal middle beam spanning >= 46% of total width.
-        # Digit 1 is a uniform vertical column strictly < 38% with no cross beam.
+        # 3. 中腰横梁跨度判别（Y 40%~60%）：
+        # 数字 3 拥有显著横向中梁（占宽 >=46%），数字 1 是竖直立柱（<38%）
         mid_strip = t[int(th * 0.40):int(th * 0.60), :]
         mid_spans = []
         for row in mid_strip:
@@ -177,15 +237,13 @@ class DigitClassifier:
         max_mid_span = max(mid_spans) if mid_spans else 0.0
 
         if max_mid_span >= 0.46:
-            # Prominent horizontal middle beam: definitively NOT 1, cut 1 off
+            # 存在明显中间横梁：绝非数字 1，大幅压低 1 的得分
             s_final[1] *= 0.20
         elif max_mid_span < 0.38 and aspect >= 1.60:
-            # Slender uniform column without middle beam: definitively NOT 3, cut 3 off
+            # 细长均匀立柱无中梁：绝非数字 3，大幅压低 3 的得分
             s_final[3] *= 0.20
 
-        # 4. Double Cavity Topology for Digit 3 vs Single Base for Digit 2
-        # Digit 3 has two deep indents on the left side (upper and lower openings).
-        # Digit 2 has a flat solid left-extended base (lower indent is negative or zero).
+        # 4. 左侧双凹槽拓扑判别（数字 3 左侧上下各有一个深凹槽，数字 2 左下角为平直实心横底）
         norm_h, norm_w = norm.shape[:2]
         left_xs = []
         for y_idx in range(norm_h):
@@ -200,18 +258,17 @@ class DigitClassifier:
             up_indent = max(upper_strip) - min_mid
             low_indent = max(lower_strip) - min_mid
             if up_indent >= 0.12 and low_indent >= 0.12:
-                # Confirmed double cavity: definitively 3, boost 3, suppress 2 & 1
+                # 确认上下双凹槽：显著提升 3，压低 2 与 1
                 s_final[3] *= 1.20
                 s_final[2] *= 0.70
                 s_final[1] *= 0.50
             elif low_indent <= 0.02 and up_indent >= 0.10:
-                # Solid bottom-left base with upper curve: definitively 2
+                # 左下实心平底 + 上方凹槽：确认为数字 2
                 s_final[2] *= 1.15
                 s_final[3] *= 0.70
 
-        # 5. Lower-mid centroid discrimination (Y 65% ~ 82% horizontal centroid X)
-        # Digit 2 has diagonal stroke leaning left (cg_x <= 0.38)
-        # Digit 3 has lower circle curve leaning right (cg_x >= 0.60)
+        # 5. 中下部质心 X 位置判别（Y 65%~82%）：
+        # 数字 2 斜撇左下延伸（cg_x <= 0.38），数字 3 下弧弯向右偏（cg_x >= 0.60）
         lower_mid = t[int(th * 0.65):int(th * 0.82), :]
         ys, xs = np.where(lower_mid > 100)
         cg_x = np.mean(xs) / float(tw) if len(xs) > 0 else 0.50
@@ -227,9 +284,16 @@ class DigitClassifier:
         return {d: max(0.0, min(1.0, float(s))) for d, s in s_final.items()}
 
     def evaluate(self, binary_crop: np.ndarray) -> dict[int, float]:
-        """Return confidence scores (0.0 ~ 1.0) by selecting the most confident view orientation.
+        """对候选二值图进行 360° 多朝向与镜像评估，返回最高峰视角对应的各数字置信度。
 
-        Supports full 360-degree rotation invariance (0 deg, 90 deg CW, 180 deg, 270 deg CCW, and mirrored).
+        支持朝向:
+            0°、180°、顺时针 90°、逆时针 90° 及水平翻转（应对前向/对向机器人视角与镜像相机）。
+
+        参数:
+            binary_crop (np.ndarray): 纠偏裁剪后的二值字符图。
+
+        返回值:
+            dict[int, float]: `{1: conf1, 2: conf2, 3: conf3}` 置信度字典。
         """
         h, w = binary_crop.shape[:2]
         if h < 8 or w < 3:
@@ -258,12 +322,20 @@ class DigitClassifier:
 
 
 def deskew_and_crop(thresh: np.ndarray, cnt: np.ndarray) -> np.ndarray:
-    """Deskew angled character using minimum area bounding rectangle and return upright crop."""
+    """利用最小外接旋转矩形将倾斜字符转正并裁剪出紧凑二值图像。
+
+    参数:
+        thresh (np.ndarray): 内圆二值化 ROI 图像。
+        cnt (np.ndarray): 目标字符轮廓点集。
+
+    返回值:
+        np.ndarray: 转正并紧凑裁剪后的字符二值图像。
+    """
     h_roi, w_roi = thresh.shape[:2]
     rect = cv2.minAreaRect(cnt)
     (cx, cy), (w, h), angle = rect
 
-    # Digits 1, 2, 3 are taller than wide. Ensure the long axis is vertical.
+    # 数字 1/2/3 均为竖直长轴字符：确保旋转后长边沿垂直方向
     if w < h:
         deskew_angle = angle
     else:
@@ -282,7 +354,7 @@ def deskew_and_crop(thresh: np.ndarray, cnt: np.ndarray) -> np.ndarray:
         bx, by, bw, bh = cv2.boundingRect(cnt)
         return thresh[by:by + bh, bx:bx + bw]
 
-    # Find the contour closest to the original center
+    # 取旋转后中心距离原字符中心最近的轮廓作为主字符
     best_c = min(
         cnts,
         key=lambda c: np.hypot(
@@ -298,11 +370,24 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
                                     cx: int, cy: int, radius: int,
                                     classifier: DigitClassifier,
                                     inner_ratio: float = 0.42) -> dict[int, float]:
-    """Inspect inner core of the ring to find digits and return scores for 1, 2, 3.
+    """从黑色圆环中心白色核心区提取并识别数字，返回对 1、2、3 的分类得分。
 
-    Default inner_ratio=0.42 strictly confines the search to the central white region,
-    completely avoiding the inner concentric rings of the contest target.
-    Automatically deskews angled digits before classification.
+    处理管线:
+        1. 严格截取 `inner_ratio * radius` 内圆区域，屏蔽内环黑线；
+        2. 检查核心区灰度动态范围与标准差，过滤纯白空环与均匀阴影；
+        3. 反色 Otsu 二值化并检查前景占比（4%~42%），小半径下附加水平闭运算保中梁；
+        4. 利用图像矩质心、直立高宽比、凸包镂空度与笔画锥度（防三角形楔形影）筛选候选轮廓；
+        5. 纠偏裁剪后调用 `classifier.evaluate()`（若多碎块则同时评估合并簇取较高分）。
+
+    参数:
+        frame (np.ndarray): 原始 BGR 图像。
+        cx, cy (int): 检出的圆环圆心坐标（像素）。
+        radius (int): 检出的圆环外半径（像素）。
+        classifier (DigitClassifier): 数字分类器实例。
+        inner_ratio (float): 核心检索区半径比例，默认 0.42。
+
+    返回值:
+        dict[int, float]: `{1: score1, 2: score2, 3: score3}` 置信度字典。
     """
     h_img, w_img = frame.shape[:2]
     inner_r = max(8, int(radius * inner_ratio))
@@ -317,7 +402,7 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
     local_cx = cx - x1
     local_cy = cy - y1
 
-    # Circular mask strictly inside inner_r
+    # 仅保留内圆范围内的像素，屏蔽四角矩形外缘
     circular_mask = np.zeros(gray.shape, dtype=np.uint8)
     cv2.circle(circular_mask, (local_cx, local_cy), inner_r, 255, -1)
 
@@ -333,7 +418,7 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
         return {1: 0.0, 2: 0.0, 3: 0.0}
 
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
-    # Inverse Otsu for dark digit on light background
+    # 白底黑字：使用反相 Otsu 自适应二值化，输出白字黑底
     _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     thresh = cv2.bitwise_and(thresh, circular_mask)
 
@@ -344,7 +429,7 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
     if fg_ratio < 0.04 or fg_ratio > 0.42:
         return {1: 0.0, 2: 0.0, 3: 0.0}
 
-    # Light morphological close to bridge fine stroke gaps without bridging to borders
+    # 轻度闭运算连接细微断点，同时防止粘连边界
     kernel_close = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
     thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel_close, iterations=1)
     if inner_r <= 28:
@@ -398,7 +483,7 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
     if not candidates:
         return {1: 0.0, 2: 0.0, 3: 0.0}
 
-    # Evaluate the largest clean central contour with automatic deskewing
+    # 评估最大有效中心轮廓（先自动纠偏再分类）
     largest = max(candidates, key=lambda c: c[1])
     cnt_largest = largest[0]
     crop_largest = deskew_and_crop(thresh, cnt_largest)
@@ -414,7 +499,7 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
         # 明显楔形梯形阴影，坚决惩罚 1
         best_scores[1] *= 0.15
 
-    # If multiple fragments exist, evaluate deskewed merged cluster
+    # 若存在多个离散笔画碎片，合并点集再评估一次取较优结果
     if len(candidates) > 1:
         merged_pts = np.vstack([c[0] for c in candidates])
         crop_merged = deskew_and_crop(thresh, merged_pts)
@@ -428,10 +513,19 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
 def match_rings_to_digits(ring_scores_list: list[dict[int, float]],
                           min_confidence: float = 0.55,
                           min_margin: float = 0.06) -> list[int]:
-    """Globally assign unique digits (1, 2, 3) to up to 3 rings without duplicate conflicts.
+    """在多个候选圆环之间执行全局互斥数字分配（1、2、3 唯一对应），并附带死区保护。
 
-    Includes deadband protection: if top score does not beat 2nd place by at least
-    min_margin, the candidate is safely demoted to 5 (unknown) to prevent false positives.
+    优化目标:
+        在保证最多 3 个数字 1/2/3 不重复冲突的前提下，优先最大化成功识别的数字个数，
+        其次最大化置信度总和；若最优分与次优分差值小于 `min_margin`，则安全降级为 5（未知）。
+
+    参数:
+        ring_scores_list (list[dict[int, float]]): 每个候选圆环的数字得分字典列表。
+        min_confidence (float): 认定为有效数字的最低置信度门限，默认 0.55。
+        min_margin (float): 最高分领先第二名的最小安全差值，默认 0.06。
+
+    返回值:
+        list[int]: 与输入圆环等长的分配编号列表（1、2、3 或 5）。
     """
     n_rings = len(ring_scores_list)
     if n_rings == 0:
@@ -443,6 +537,7 @@ def match_rings_to_digits(ring_scores_list: list[dict[int, float]],
     best_assignment = [5] * n_rings
     best_total_score = -1.0
 
+    # 枚举 1/2/3 到各圆环的全部无重复排列组合
     possible_permutations = list(itertools.permutations(all_digits, min(n_rings, 3)))
     if n_rings > 3:
         base_perms = possible_permutations
@@ -463,13 +558,13 @@ def match_rings_to_digits(ring_scores_list: list[dict[int, float]],
             else:
                 valid_perm[ring_idx] = 5
 
+        # 有效识别数量权重为 10.0，确保优先最大化识别出的环总数
         composite_score = current_valid_count * 10.0 + current_score
         if composite_score > best_total_score:
             best_total_score = composite_score
             best_assignment = valid_perm
 
-    # Deadband protection: safely demote borderline / ambiguous candidates to 5 (unknown)
-    # Strictly enforces that target score must be >= min_confidence, and must beat 2nd place by min_margin
+    # 死区保护：若目标得分低于阈值，或第一名与第二名置信度差值不足 min_margin，降级为 5（未知）
     safe_assignment = list(best_assignment)
     for ring_idx, digit in enumerate(safe_assignment):
         if digit in (1, 2, 3):

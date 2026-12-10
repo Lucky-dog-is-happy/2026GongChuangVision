@@ -10,11 +10,14 @@ venv/
 env/
 .env
 
-# Large archives & PDFs
+# Large archives & PDFs (keep curated project guide PDF)
 *.zip
 *.7z
 *.tar.*
 *.pdf
+!docs/scripts_guide.pdf
+*.doc
+*.tft
 
 # External references & hardware vendor libraries
 RCS_Robot_Upper/
@@ -40,5 +43,7 @@ obstacle_review_output/
 perspective_output/
 perspective_compare/
 ipm_bev_output/
+mask_output/
 agv_vision_pro/
 *.mp4
+.pytest_cache/

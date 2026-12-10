@@ -1,4 +1,16 @@
-"""Threaded camera reader for non-blocking frame capture."""
+"""多线程非阻塞摄像头读取封装模块。
+
+功能说明:
+    使用独立的后台守护线程不断从 OpenCV VideoCapture 抽取最新帧并覆盖缓存，
+    彻底消除摄像头内部缓冲区积压导致的画面延迟（lag），让视觉主循环始终拿到最新图像。
+
+使用示例:
+    >>> from upper_machine.camera import ThreadedCamera
+    >>> cam = ThreadedCamera(0, width=640, height=480)
+    >>> if cam.start():
+    ...     ok, frame = cam.read()
+    ...     cam.stop()
+"""
 
 import threading
 import time
@@ -8,23 +20,43 @@ import numpy as np
 
 
 class ThreadedCamera:
-    """Non-blocking threaded camera reader that continuously grabs the latest frame."""
+    """非阻塞多线程摄像头读取器，持续抓取并保存最新一帧图像。"""
 
     def __init__(self, src: int | str, width: int = 640, height: int = 480):
+        """初始化摄像头设备对象并尝试设置分辨率。
+
+        参数:
+            src (int | str): 摄像头索引号（如 0）或设备节点路径（如 '/dev/video20'）。
+            width (int): 期望采集图像宽度（像素），默认 640。
+            height (int): 期望采集图像高度（像素），默认 480。
+        """
+        # src: 摄像头设备源（整数索引或设备路径）
         self.src = src
+        # width / height: 目标采集分辨率
         self.width = width
         self.height = height
+        # cap: OpenCV VideoCapture 实例
         self.cap = cv2.VideoCapture(src)
         if self.cap.isOpened():
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        # lock: 保护最新帧缓存的线程互斥锁
         self.lock = threading.Lock()
+        # frame: 最新采集到的 BGR 图像矩阵
         self.frame: np.ndarray | None = None
+        # ret: 最近一次 cap.read() 的成功标志
         self.ret: bool = False
+        # running: 控制后台采集线程运行的标志位
         self.running: bool = False
+        # thread: 后台守护采集线程句柄
         self.thread: threading.Thread | None = None
 
     def start(self) -> bool:
+        """开启摄像头（若初始化时未打开则重试一次）并启动后台采集线程。
+
+        返回值:
+            bool: 摄像头成功打开且采集线程已启动返回 True，否则返回 False。
+        """
         if not self.cap.isOpened():
             self.cap = cv2.VideoCapture(self.src)
             if self.cap.isOpened():
@@ -38,24 +70,33 @@ class ThreadedCamera:
         return True
 
     def _update(self):
+        """后台采集线程主循环：高频调用 cap.read() 刷新最新图像缓存。"""
         while self.running:
             ret, frame = self.cap.read()
             with self.lock:
                 self.ret = ret
                 if ret:
                     self.frame = frame
+            # 短暂休眠 2ms 避免空转占满单核 CPU
             time.sleep(0.002)
 
     def read(self) -> tuple[bool, np.ndarray | None]:
+        """线程安全地获取当前最新一帧图像的副本。
+
+        返回值:
+            tuple[bool, np.ndarray | None]: (是否成功读到帧, 图像副本数组或 None)。
+        """
         with self.lock:
             if self.frame is None:
                 return self.ret, None
             return self.ret, self.frame.copy()
 
     def is_opened(self) -> bool:
+        """检查底层 VideoCapture 设备是否处于打开状态。"""
         return self.cap.isOpened()
 
     def stop(self):
+        """停止后台采集线程并释放摄像头硬件资源。"""
         self.running = False
         if self.thread and self.thread.is_alive():
             self.thread.join(timeout=0.5)

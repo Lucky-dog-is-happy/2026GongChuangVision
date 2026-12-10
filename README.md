@@ -128,23 +128,35 @@ uv run python run_upper.py --list-ports
 
 ### 2. 独立调试辅助工具
 
-项目根目录下提供了针对各子功能的轻量级单模块测试工具：
+项目已将全部独立调试、标定与可视化工具归档至 [`scripts/`](scripts/) 目录（完整说明见 [`docs/scripts_guide.md`](docs/scripts_guide.md) 与 [`docs/scripts_guide.pdf`](docs/scripts_guide.pdf)）：
 
-1. **HSV 颜色阈值实时滑动条调参工具**：
+1. **像素与矩形区域 HSV 取色器**：
    ```bash
-   uv run python hsv_tuner.py --camera 0
+   uv run python scripts/hsv_picker.py --image raw_images/digits_10.jpeg
    ```
-2. **多目标黑环与数字融合独立测试工具**：
+2. **HSV 与物块识别逻辑双掩模对比工具（支持图片与实时摄像头）**：
    ```bash
-   uv run python digit_detector.py --camera 0
+   uv run python scripts/block_mask_viewer.py --image raw_images/digits_10.jpeg --lower 17,75,70 --upper 38,255,255
+   uv run python scripts/block_mask_viewer.py --camera 0 --preset blue --logic blue
    ```
-3. **交互式摄像头拍照采集工具**：
+3. **HSV 颜色阈值实时滑动条调参工具**：
    ```bash
-   uv run python capture_photo.py --camera 2 --prefix digits
+   uv run python scripts/hsv_tuner.py --camera 0
    ```
-4. **单文件版上位机运行入口**（供备用）：
+4. **多目标黑环与数字融合独立测试工具**：
    ```bash
-   uv run python upper_machine.py
+   uv run python scripts/digit_detector.py --camera 0
+   ```
+5. **交互式摄像头拍照采集工具**：
+   ```bash
+   uv run python scripts/capture_photo.py --camera 2 --prefix digits
+   ```
+6. **障碍物标定与分区验证工具链**：
+   ```bash
+   uv run python scripts/ipm_calibration.py --image raw_images/digits_10.jpeg --dst-mode diamond --out-size 1200x1000
+   uv run python scripts/polygon_zones.py --image ipm_bev_output/01_uploaded_media_11_1796544038967_bev.jpg --output track_zones.yaml
+   uv run python scripts/obstacle_tuner.py --camera 4
+   uv run python scripts/detect_obstacle.py
    ```
 
 ---

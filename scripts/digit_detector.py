@@ -48,7 +48,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 # Add rcs_comm to sys.path for optional real serial testing
-BASE_COMM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "RCS_Robot_Upper", "src", "rcs_comm")
+BASE_COMM = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "RCS_Robot_Upper", "src", "rcs_comm")
 for pkg in ["rcs_serial", "rcs_ptl"]:
     p = os.path.join(BASE_COMM, pkg)
     if os.path.exists(p) and p not in sys.path:
