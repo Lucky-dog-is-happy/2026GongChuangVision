@@ -40,23 +40,25 @@
   - QR 摄像头：`QR_CAM_MODE_QR`（12 位任务码扫描） / `QR_CAM_MODE_OBSTACLE`（黑色圆柱障碍物检测 + 分区定位）。
 
 ```bash
-# 1. 标准实机启动（自动读取 config.yaml）
+# 1. 标准实机启动（自动读取 config.yaml，默认显示双摄像头画面与串口屏，关闭 HDMI 状态看板 UI）
 uv run python run_upper.py
 
-# 2. 启用 IPM 标定与赛道分区，支持 0x08 切换至障碍物模式后上报 0x09 分区编号
+# 2. 开启 HDMI 全屏任务状态看板 UI
+uv run python run_upper.py --hdmi
+
+# 3. 启用 IPM 标定与赛道分区，支持 0x08 切换至障碍物模式后上报 0x09 分区编号
 uv run python run_upper.py --calib ipm_calibration.json --zones track_zones.yaml
 
-# 3. 初始直接进入障碍物检测模式（本地无串口/无大屏调试）
-uv run python run_upper.py --qr-cam-mode obstacle --calib ipm_calibration.json --zones track_zones.yaml --no-serial --no-display
+# 4. 初始直接进入障碍物检测模式（本地无串口/无大屏调试）
+uv run python run_upper.py --qr-cam-mode obstacle --calib ipm_calibration.json --zones track_zones.yaml --no-serial --no-screen
 
-# 4. 单目模式（禁用 QR 摄像头，仅保留物料/圆环摄像头 + 串口）
+# 5. 单目模式（禁用 QR 摄像头，仅保留物料/圆环摄像头 + 串口）
 uv run python run_upper.py --no-qr
 
-# 5. 窗口化大屏监控（方便观察终端日志）或彻底关闭大屏 UI
-uv run python run_upper.py --no-fullscreen
-uv run python run_upper.py --no-display
+# 6. 开启 HDMI 状态看板 UI 并使用窗口化显示
+uv run python run_upper.py --hdmi --no-fullscreen
 
-# 6. 列出系统当前可用串口并退出
+# 7. 列出系统当前可用串口并退出
 uv run python run_upper.py --list-ports
 ```
 
@@ -67,10 +69,12 @@ uv run python run_upper.py --list-ports
 | `--no-qr` | 关闭 QR 摄像头，进入单目模式 |
 | `--width` / `--height` | 摄像头采集分辨率（默认 `640x480`） |
 | `--serial-port` / `--baudrate` / `--no-serial` | 串口设备、波特率（115200）或关闭串口输出 |
+| `--screen-port` / `--screen-baudrate` / `--no-screen` | 淘晶驰串口屏独立串口、波特率（115200）或禁用串口屏 |
 | `--mode {block,ring}` | 块摄像头初始模式（可被下位机 `0x04` 帧覆盖） |
 | `--qr-cam-mode {qr,obstacle}` | QR 摄像头初始模式（可被下位机 `0x08` 帧覆盖） |
 | `--calib <json>` / `--zones <yaml>` | 障碍物俯视单应性标定文件与多边形分区文件 |
-| `--no-display` / `--no-fullscreen` | 关闭全屏状态监视窗口，或改为 1280×720 窗口模式 |
+| `--hdmi` / `--display` / `--no-display` / `--no-hdmi` | 开启或关闭 HDMI 任务状态看板 UI（默认关闭，仅保留双摄像头画面与串口屏） |
+| `--no-fullscreen` | 开启 `--hdmi` 时将状态监视窗口改为 1280×720 窗口模式 |
 
 **运行时快捷键**（激活任意 OpenCV 窗口时可用）：`ESC` 安全退出、`m` 切换 `BLOCK/RING`、`o` 切换 `QR/OBSTACLE`、`r` 重置 QR 状态与 `0x07` 锁、`p` 打印当前帧目标、`1/2/3/4` 调计数、`f` 切换全屏。
 

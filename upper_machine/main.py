@@ -79,6 +79,7 @@ from .serial_comm import (
     TaskRxLimiter,
 )
 from .status_display import TaskDisplay
+from .screen_serial import ScreenSerialConfig, ScreenSerialDisplay
 from .yaml_config import load_yaml_file
 
 # DEFAULT_CONFIG_PATH: 仓库根目录默认 config.yaml 路径
@@ -115,6 +116,7 @@ def _yaml_defaults(cfg: dict) -> dict:
     ser = cfg.get("serial", {}) or {}
     mode_sec = cfg.get("mode", {}) or {}
     disp = cfg.get("display", {}) or {}
+    screen_sec = cfg.get("screen_serial", {}) or {}
     blk = cfg.get("block", {}) or {}
     ring = cfg.get("ring", {}) or {}
 
@@ -136,6 +138,13 @@ def _yaml_defaults(cfg: dict) -> dict:
         "qr_cam_mode": mode_sec.get("initial_qr_cam_mode"),
         "no_display": disp.get("no_display"),
         "no_fullscreen": disp.get("no_fullscreen"),
+        "screen_port": screen_sec.get("port"),
+        "screen_baudrate": screen_sec.get("baudrate"),
+        "no_screen": (
+            (not bool(screen_sec.get("enabled")))
+            if "enabled" in screen_sec and screen_sec.get("enabled") is not None
+            else None
+        ),
         "block_min_radius": blk.get("min_radius"),
         "block_max_radius": blk.get("max_radius"),
         "block_min_circularity": blk.get("min_circularity"),
@@ -227,11 +236,22 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
     parser.add_argument("--flip-v", action="store_true",
                         help="Vertically flip camera frame (for inverted mounting)")
 
-    # ── 全屏状态显示面板开关 ──
-    parser.add_argument("--no-display", action="store_true",
-                        help="Disable full-screen task code & gripper status display (enabled by default)")
+    # ── HDMI 大屏状态面板开关（默认关闭，保留双摄像头窗口与串口屏） ──
+    parser.add_argument("--hdmi", "--display", dest="no_display", action="store_false",
+                        help="Enable HDMI full-screen Task & Gripper Status Monitor (disabled by default)")
+    parser.add_argument("--no-display", "--no-hdmi", dest="no_display", action="store_true",
+                        help="Disable HDMI Task & Gripper Status Monitor (default)")
     parser.add_argument("--no-fullscreen", action="store_true",
-                        help="Run display in windowed mode instead of fullscreen")
+                        help="Run status display in windowed mode instead of fullscreen")
+
+    # ── 淘晶驰串口屏直连参数（默认开启，独立串口） ──
+    parser.add_argument("--screen-port", type=str, default="/dev/ttyS3",
+                        help="Dedicated serial port for TJC HMI screen (default '/dev/ttyS3')")
+    parser.add_argument("--screen-baudrate", type=int, default=115200,
+                        help="Serial screen baudrate (default 115200)")
+    parser.add_argument("--no-screen", action="store_true",
+                        help="Disable direct serial screen output")
+    parser.set_defaults(no_display=True)
     if yaml_cfg:
         defaults = _yaml_defaults(yaml_cfg)
         if "qr_camera" in defaults:
@@ -354,7 +374,7 @@ def main(argv: list[str] | None = None):
         load_zones_from_yaml(zones_file, (td_w, td_h)) if (zones_file is not None and zones_file.exists()) else []
     )
 
-    # ── 7. 创建 OpenCV 预览窗口与全屏任务状态监视器 ────────────────────────────
+    # ── 7. 创建双摄像头 OpenCV 预览窗口、可选 HDMI 状态看板及淘晶驰串口屏 ──────
     WIN_QR = "QR / Obstacle Camera (ESC=quit, o=qr/obs, m=block/ring)"
     WIN_BLOCK = "Block/Ring Camera (ESC=quit, m=toggle mode, p=print)"
     WIN_DISPLAY = "Task & Gripper Status Monitor"
@@ -373,12 +393,26 @@ def main(argv: list[str] | None = None):
             cv2.setWindowProperty(WIN_DISPLAY, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
         else:
             cv2.resizeWindow(WIN_DISPLAY, 1280, 720)
-        print(f"Status Display: ENABLED ({'FULLSCREEN' if not args.no_fullscreen else 'WINDOWED'})")
+        print(f"Status Display (HDMI UI): ENABLED ({'FULLSCREEN' if not args.no_fullscreen else 'WINDOWED'})")
     else:
-        print("Status Display: DISABLED (--no-display)")
+        print("Status Display (HDMI UI): DISABLED (default; pass --hdmi or --display to enable)")
+
+    screen_display: ScreenSerialDisplay | None = None
+    if not args.no_screen and args.screen_port:
+        screen_cfg = ScreenSerialConfig.from_yaml_dict(yaml_cfg.get("screen_serial"))
+        screen_cfg.port = args.screen_port
+        screen_cfg.baudrate = args.screen_baudrate
+        candidate_screen = ScreenSerialDisplay(screen_cfg)
+        if candidate_screen.open():
+            screen_display = candidate_screen
+            screen_display.update(None, 0, 0, force=True)
+    else:
+        print("Serial Screen: DISABLED (--no-screen)")
 
     # ── 8. 初始化状态机运行时变量 ─────────────────────────────────────────────
     last_task_code = TaskCode()   # 当前生效的任务码对象
+    pick_count = 0                # 当前抓取次数统计（独立于 HDMI 看板，供串口屏同步）
+    place_count = 0               # 当前放置次数统计（独立于 HDMI 看板，供串口屏同步）
     qr_candidate = ""             # 连续帧防抖候选任务码文本
     qr_match_count = 0            # 同一候选文本连续命中帧数（满 3 帧确认）
     qr_send_until = 0.0           # 任务码串口广播截止时间戳（秒）
@@ -395,6 +429,15 @@ def main(argv: list[str] | None = None):
     qr_cam_mode = QR_CAM_MODE_OBSTACLE if args.qr_cam_mode == "obstacle" else QR_CAM_MODE_QR
     obstacles: list[ObstacleInfo] = []  # 当前帧检测到的黑色障碍物列表
 
+    def sync_ui_displays():
+        """同步任务码与抓取/放置计数到已启用的 HDMI 看板和串口屏。"""
+        code_text = last_task_code.raw if last_task_code.valid else None
+        if task_display:
+            task_display.set_task_code(code_text)
+            task_display.set_counts(pick=pick_count, place=place_count)
+        if screen_display:
+            screen_display.update(code_text, pick_count, place_count)
+
     def trigger_qr_reset():
         """复位二维码识别状态与下位机任务码锁定标志，恢复 QR 扫描（保持 0x07 总配额不重置）。"""
         nonlocal qr_active, last_task_code, qr_candidate, qr_match_count
@@ -410,8 +453,7 @@ def main(argv: list[str] | None = None):
         qr_confirmed = False
         qr_cam_mode = QR_CAM_MODE_QR
         rx_task_limiter.reset_active()
-        if task_display:
-            task_display.set_task_code(None)
+        sync_ui_displays()
         if args.no_qr or cam_qr is None:
             print("[QR Reset] Cleared task code state (QR camera is disabled via --no-qr).")
             return
@@ -433,345 +475,352 @@ def main(argv: list[str] | None = None):
     # ════════════════════════════════════════════════════════════════════════
     #  主视觉循环 (MAIN LOOP)
     # ════════════════════════════════════════════════════════════════════════
-    while True:
-        now = time.time()
+    try:
+        while True:
+            now = time.time()
 
-        # ── A. 非阻塞轮询下位机串口指令（模式切换、复位、任务码下发、夹爪统计） ──
-        if sender:
-            events = sender.poll_events()
-            if events.new_mode is not None and events.new_mode != mode:
-                mode = events.new_mode
-                print(f"[RX] Mode -> {'RING' if mode == MODE_RING else 'BLOCK'}")
+            # ── A. 非阻塞轮询下位机串口指令（模式切换、复位、任务码下发、夹爪统计） ──
+            if sender:
+                events = sender.poll_events()
+                if events.new_mode is not None and events.new_mode != mode:
+                    mode = events.new_mode
+                    print(f"[RX] Mode -> {'RING' if mode == MODE_RING else 'BLOCK'}")
 
-            if events.new_qr_cam_mode is not None and events.new_qr_cam_mode != qr_cam_mode:
-                qr_cam_mode = events.new_qr_cam_mode
-                obstacles = []
-                print(
-                    f"[RX] QR Cam Mode -> "
-                    f"{'OBSTACLE' if qr_cam_mode == QR_CAM_MODE_OBSTACLE else 'QR'}"
-                )
-
-            if events.qr_reset:
-                print("[RX] Received MSG_QR_RESET (0x06) from lower board. Resetting QR scanner.")
-                trigger_qr_reset()
-
-            # 处理 0x07 下位机任务码上报（优先级高于摄像头扫描，受单次开机 5 次限额约束）
-            for raw_tc in events.task_codes:
-                accepted, tc, reason = rx_task_limiter.try_accept(raw_tc)
-                if accepted and tc is not None:
-                    last_task_code = tc
-                    qr_confirmed = True
-                    qr_send_until = 0.0
-                    if task_display:
-                        task_display.set_task_code(tc.raw)
-                        cv2.imshow(WIN_DISPLAY, task_display.render_frame())
+                if events.new_qr_cam_mode is not None and events.new_qr_cam_mode != qr_cam_mode:
+                    qr_cam_mode = events.new_qr_cam_mode
+                    obstacles = []
                     print(
-                        f"[RX TaskCode] Accepted ({rx_task_limiter.accepted_count}/"
-                        f"{rx_task_limiter.max_accepts}): {tc.raw}"
+                        f"[RX] QR Cam Mode -> "
+                        f"{'OBSTACLE' if qr_cam_mode == QR_CAM_MODE_OBSTACLE else 'QR'}"
                     )
-                elif reason == "invalid":
-                    print(f"[RX TaskCode] Invalid task code ignored: {raw_tc!r}")
-                elif reason == "limit_reached" and not rx_limit_warned:
-                    print(
-                        f"[RX TaskCode] Reached max accepts ({rx_task_limiter.max_accepts}) "
-                        "for this boot; ignoring further 0x07 frames."
-                    )
-                    rx_limit_warned = True
 
-            # 同步更新全屏看板上的抓取/放置次数
-            if task_display:
+                if events.qr_reset:
+                    print("[RX] Received MSG_QR_RESET (0x06) from lower board. Resetting QR scanner.")
+                    trigger_qr_reset()
+
+                # 处理 0x07 下位机任务码上报（优先级高于摄像头扫描，受单次开机 5 次限额约束）
+                for raw_tc in events.task_codes:
+                    accepted, tc, reason = rx_task_limiter.try_accept(raw_tc)
+                    if accepted and tc is not None:
+                        last_task_code = tc
+                        qr_confirmed = True
+                        qr_send_until = 0.0
+                        sync_ui_displays()
+                        if task_display:
+                            cv2.imshow(WIN_DISPLAY, task_display.render_frame())
+                        print(
+                            f"[RX TaskCode] Accepted ({rx_task_limiter.accepted_count}/"
+                            f"{rx_task_limiter.max_accepts}): {tc.raw}"
+                        )
+                    elif reason == "invalid":
+                        print(f"[RX TaskCode] Invalid task code ignored: {raw_tc!r}")
+                    elif reason == "limit_reached" and not rx_limit_warned:
+                        print(
+                            f"[RX TaskCode] Reached max accepts ({rx_task_limiter.max_accepts}) "
+                            "for this boot; ignoring further 0x07 frames."
+                        )
+                        rx_limit_warned = True
+
+                # 同步更新本地抓取/放置次数，并刷新串口屏与 HDMI 看板
                 if events.set_pick is not None:
-                    task_display.set_counts(pick=events.set_pick)
-                    print(f"[RX Gripper] Set Pick: {events.set_pick}")
+                    pick_count = max(0, int(events.set_pick))
+                    print(f"[RX Gripper] Set Pick: {pick_count}")
                 elif events.pick_delta != 0:
-                    task_display.increment_pick(events.pick_delta)
-                    print(f"[RX Gripper] Pick {events.pick_delta:+d} -> Total: {task_display.pick_count}")
+                    pick_count = max(0, pick_count + events.pick_delta)
+                    print(f"[RX Gripper] Pick {events.pick_delta:+d} -> Total: {pick_count}")
 
                 if events.set_place is not None:
-                    task_display.set_counts(place=events.set_place)
-                    print(f"[RX Gripper] Set Place: {events.set_place}")
+                    place_count = max(0, int(events.set_place))
+                    print(f"[RX Gripper] Set Place: {place_count}")
                 elif events.place_delta != 0:
-                    task_display.increment_place(events.place_delta)
-                    print(f"[RX Gripper] Place {events.place_delta:+d} -> Total: {task_display.place_count}")
+                    place_count = max(0, place_count + events.place_delta)
+                    print(f"[RX Gripper] Place {events.place_delta:+d} -> Total: {place_count}")
 
-        # ── B. QR 摄像头处理（二维码任务码识别 或 黑色圆柱障碍物检测） ──────────
-        if qr_active and cam_qr:
-            ret_qr, frame_qr = cam_qr.read()
-            if not ret_qr or frame_qr is None:
-                consecutive_qr_fails += 1
-                if consecutive_qr_fails > 100:
-                    print("[ERROR] QR camera failed continuously. Exiting.", file=sys.stderr)
+                if (events.set_pick is not None or events.pick_delta != 0
+                        or events.set_place is not None or events.place_delta != 0):
+                    sync_ui_displays()
+
+            # ── B. QR 摄像头处理（二维码任务码识别 或 黑色圆柱障碍物检测） ──────────
+            if qr_active and cam_qr:
+                ret_qr, frame_qr = cam_qr.read()
+                if not ret_qr or frame_qr is None:
+                    consecutive_qr_fails += 1
+                    if consecutive_qr_fails > 100:
+                        print("[ERROR] QR camera failed continuously. Exiting.", file=sys.stderr)
+                        break
+                    time.sleep(0.005)
+                else:
+                    consecutive_qr_fails = 0
+                    if qr_cam_mode == QR_CAM_MODE_OBSTACLE:
+                        # 障碍物检测模式：启用 IPM 投影与区域查找（有分区配置时最多保留前 2 个大目标）
+                        obstacles, display_qr, _ = detect_black_obstacles(
+                            frame_qr, obs_cfg, obs_homography,
+                            zones=obs_zones, max_obstacles=2 if obs_zones else None,
+                        )
+                        draw_obstacles(display_qr, obstacles)
+                        zone_summary = (
+                            " | ".join(f"#{i}:{o.zone_name or 'outside'}" for i, o in enumerate(obstacles, 1))
+                            if obs_zones and obstacles else f"Found: {len(obstacles)}"
+                        )
+                        draw_status(display_qr, f"QR-Cam: OBSTACLE | {zone_summary}")
+                    else:
+                        # 二维码识别模式：未确认且未被下位机 0x07 锁定时执行连续 3 帧一致防抖检测
+                        obstacles = []
+                        display_qr = frame_qr.copy()
+                        if not qr_confirmed and not rx_task_limiter.active:
+                            results, points = qr_detector.detectAndDecode(frame_qr)
+                            if results:
+                                for text, pt in zip(results, points):
+                                    tc = parse_task_code(text)
+                                    if tc.valid:
+                                        if tc.raw == qr_candidate:
+                                            qr_match_count += 1
+                                        else:
+                                            qr_candidate = tc.raw
+                                            qr_match_count = 1
+                                        print(f"[QR] Candidate: {tc.raw} ({qr_match_count}/3)")
+                                        if qr_match_count >= 3:
+                                            last_task_code = tc
+                                            print(f"[QR] Confirmed: {tc.raw}. "
+                                                  f"Will broadcast for {args.qr_send_duration}s (every {args.qr_send_interval}s).")
+                                            sync_ui_displays()
+                                            if sender:
+                                                sender.send_task_code(tc)  # 确认后立即发出第一帧
+                                            last_qr_send_time = now
+                                            qr_send_until = now + args.qr_send_duration
+                                            task_code_sent = True
+                                            qr_confirmed = True
+                                            # 保持 QR 摄像头常开常显，仅停止继续解码
+                                            break
+
+                                    pts = pt.astype(int).reshape((-1, 1, 2))
+                                    cv2.polylines(display_qr, [pts], True, (0, 255, 0), 2)
+                                    cx, cy = pts[:, 0, :].mean(axis=0).astype(int)
+                                    cv2.putText(display_qr, f"QR: {text}", (cx, cy - 10),
+                                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+
+                        draw_task_code(display_qr, last_task_code)
+                    cv2.imshow(WIN_QR, display_qr)
+
+            # ── C. 物料/圆环主摄像头读帧与视觉检测 ──────────────────────────────────
+            ret_block, frame_block = cam_block.read()
+            if not ret_block or frame_block is None:
+                consecutive_block_fails += 1
+                if consecutive_block_fails > 100:
+                    print("[ERROR] Block camera failed continuously. Exiting.", file=sys.stderr)
                     break
                 time.sleep(0.005)
+                continue
+            consecutive_block_fails = 0
+
+            # 可选硬件安装方向翻转矫正
+            if args.flip_h and args.flip_v:
+                frame_block = cv2.flip(frame_block, -1)
+            elif args.flip_h:
+                frame_block = cv2.flip(frame_block, 1)
+            elif args.flip_v:
+                frame_block = cv2.flip(frame_block, 0)
+
+            hsv = cv2.cvtColor(frame_block, cv2.COLOR_BGR2HSV)
+            display_block = frame_block.copy()
+            blocks = []
+            rings = []
+
+            if mode == MODE_RING:
+                # 圆环检测 + 中心数字 1/2/3 分类
+                rings = detect_rings(
+                    frame_block, hsv,
+                    min_radius=args.ring_min_radius,
+                    max_radius=args.ring_max_radius,
+                    min_color_area=args.ring_min_area,
+                    param2=args.ring_param2,
+                    digit_classifier=digit_classifier,
+                    max_rings=3,
+                    digit_min_conf=args.digit_min_conf,
+                )
+                draw_rings(display_block, rings)
+                target_ids = [str(r.digit_id) if r.digit_id in (1, 2, 3) else "?" for r in rings]
+                ring_desc = f" [{', '.join(target_ids)}]" if target_ids else ""
+                status = f"Mode: RING (black){ring_desc} | Rings: {len(rings)}"
             else:
-                consecutive_qr_fails = 0
-                if qr_cam_mode == QR_CAM_MODE_OBSTACLE:
-                    # 障碍物检测模式：启用 IPM 投影与区域查找（有分区配置时最多保留前 2 个大目标）
-                    obstacles, display_qr, _ = detect_black_obstacles(
-                        frame_qr, obs_cfg, obs_homography,
-                        zones=obs_zones, max_obstacles=2 if obs_zones else None,
-                    )
-                    draw_obstacles(display_qr, obstacles)
-                    zone_summary = (
-                        " | ".join(f"#{i}:{o.zone_name or 'outside'}" for i, o in enumerate(obstacles, 1))
-                        if obs_zones and obstacles else f"Found: {len(obstacles)}"
-                    )
-                    draw_status(display_qr, f"QR-Cam: OBSTACLE | {zone_summary}")
+                # 彩色物块检测（若任务码已确认，传入颜色集合作为深蓝/天蓝强先验）
+                active_target_colors = (
+                    set(last_task_code.batch1_colors + last_task_code.batch2_colors)
+                    if last_task_code.valid else None
+                )
+                blocks = detect_blocks(
+                    hsv,
+                    frame=frame_block,
+                    target_colors=active_target_colors,
+                    min_radius=args.block_min_radius,
+                    max_radius=args.block_max_radius,
+                    min_fill_ratio=args.block_min_fill,
+                    min_circularity=args.block_min_circularity,
+                    min_aspect_ratio=args.block_min_aspect,
+                )
+                draw_blocks(display_block, blocks)
+                status = f"Mode: BLOCK | Blocks: {len(blocks)}"
+
+            # 拼接底部状态栏（串口状态 + QR/广播/障碍物状态）
+            if sender and sender.link:
+                status += f" | Serial: {args.serial_port}"
+            elif not args.no_serial:
+                status += " | Serial: disconnected"
+            else:
+                status += " | Serial: off"
+
+            if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
+                status += f" | QR-Cam: OBSTACLE ({len(obstacles)})"
+            elif qr_active and not qr_confirmed:
+                status += f" | QR: scanning ({qr_match_count}/3)"
+            elif last_task_code.valid and now < qr_send_until:
+                remaining = qr_send_until - now
+                status += f" | TaskCode: broadcasting ({remaining:.1f}s left)"
+            elif last_task_code.valid:
+                status += f" | TaskCode: done ({last_task_code.raw})"
+            else:
+                status += " | QR: off"
+
+            draw_status(display_block, status)
+            cv2.imshow(WIN_BLOCK, display_block)
+
+            # 刷新全屏任务与夹爪状态面板
+            if task_display:
+                disp_frame = task_display.render_frame()
+                cv2.imshow(WIN_DISPLAY, disp_frame)
+
+            # ── D. 周期性广播任务码（广播窗口期内按 qr_send_interval 定时重发） ────
+            if sender and last_task_code.valid and now < qr_send_until:
+                if now - last_qr_send_time >= args.qr_send_interval:
+                    sender.send_task_code(last_task_code)
+                    last_qr_send_time = now
+
+            # ── E. 周期性串口上报检测结果（或无串口模式下打印终端日志） ─────────────
+            if now - last_send_time >= args.send_interval:
+                if sender:
+                    # 即使无目标也固定发送 count=0 帧，充当心跳并清空下位机旧缓存
+                    if mode == MODE_RING:
+                        sender.send_rings(rings)
+                    else:
+                        sender.send_blocks(blocks)
                 else:
-                    # 二维码识别模式：未确认且未被下位机 0x07 锁定时执行连续 3 帧一致防抖检测
-                    obstacles = []
-                    display_qr = frame_qr.copy()
-                    if not qr_confirmed and not rx_task_limiter.active:
-                        results, points = qr_detector.detectAndDecode(frame_qr)
-                        if results:
-                            for text, pt in zip(results, points):
-                                tc = parse_task_code(text)
-                                if tc.valid:
-                                    if tc.raw == qr_candidate:
-                                        qr_match_count += 1
-                                    else:
-                                        qr_candidate = tc.raw
-                                        qr_match_count = 1
-                                    print(f"[QR] Candidate: {tc.raw} ({qr_match_count}/3)")
-                                    if qr_match_count >= 3:
-                                        last_task_code = tc
-                                        print(f"[QR] Confirmed: {tc.raw}. "
-                                              f"Will broadcast for {args.qr_send_duration}s (every {args.qr_send_interval}s).")
-                                        if task_display:
-                                            task_display.set_task_code(tc.raw)
-                                        if sender:
-                                            sender.send_task_code(tc)  # 确认后立即发出第一帧
-                                        last_qr_send_time = now
-                                        qr_send_until = now + args.qr_send_duration
-                                        task_code_sent = True
-                                        qr_confirmed = True
-                                        # 保持 QR 摄像头常开常显，仅停止继续解码
-                                        break
+                    if mode == MODE_RING:
+                        if rings:
+                            desc_list = [
+                                f"Target #{r.digit_id}(conf={r.confidence:.2f})@({r.cx},{r.cy},r={r.radius})"
+                                if r.digit_id in (1, 2, 3) else f"Ring unknown@({r.cx},{r.cy},r={r.radius})"
+                                for r in rings
+                            ]
+                            print(f"[Vision RING] {len(rings)} ring(s): {', '.join(desc_list)}")
+                        else:
+                            print("[Vision RING] 0 ring(s): none")
+                    else:
+                        if blocks:
+                            desc_list = [f"{b.color}@({b.cx},{b.cy},r={b.radius})" for b in blocks]
+                            print(f"[Vision BLOCK] {len(blocks)} block(s): {', '.join(desc_list)}")
+                        else:
+                            print("[Vision BLOCK] 0 block(s): none")
+                # 若 QR 摄像头处于障碍物模式，同步上报分区 0x09 并打印障碍物详情
+                if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
+                    if sender and obs_zones:
+                        for o in obstacles:
+                            if o.zone_id is not None and OBSTACLE_ZONE_MIN <= o.zone_id <= OBSTACLE_ZONE_MAX:
+                                sender.send_obstacle_zone(o.zone_id)
+                    if obstacles:
+                        obs_desc = ", ".join(
+                            (f"[{o.zone_name or 'outside'}] " if obs_zones else "")
+                            + f"W={o.width} H={o.height} A={o.area:.0f} Base=({o.base_x},{o.base_y})"
+                            + (f" TD=({o.topdown_xy[0]:.0f},{o.topdown_xy[1]:.0f})" if o.topdown_xy else "")
+                            for o in obstacles
+                        )
+                        print(f"[Vision OBSTACLE] {len(obstacles)} obstacle(s): {obs_desc}")
+                    else:
+                        print("[Vision OBSTACLE] 0 obstacle(s): none")
+                last_send_time = now
 
-                                pts = pt.astype(int).reshape((-1, 1, 2))
-                                cv2.polylines(display_qr, [pts], True, (0, 255, 0), 2)
-                                cx, cy = pts[:, 0, :].mean(axis=0).astype(int)
-                                cv2.putText(display_qr, f"QR: {text}", (cx, cy - 10),
-                                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-
-                    draw_task_code(display_qr, last_task_code)
-                cv2.imshow(WIN_QR, display_qr)
-
-        # ── C. 物料/圆环主摄像头读帧与视觉检测 ──────────────────────────────────
-        ret_block, frame_block = cam_block.read()
-        if not ret_block or frame_block is None:
-            consecutive_block_fails += 1
-            if consecutive_block_fails > 100:
-                print("[ERROR] Block camera failed continuously. Exiting.", file=sys.stderr)
+            # ── F. 键盘交互调试快捷键处理 ──────────────────────────────────────────
+            key = cv2.waitKey(1) & 0xFF
+            if key == 27:          # ESC 退出主循环
                 break
-            time.sleep(0.005)
-            continue
-        consecutive_block_fails = 0
-
-        # 可选硬件安装方向翻转矫正
-        if args.flip_h and args.flip_v:
-            frame_block = cv2.flip(frame_block, -1)
-        elif args.flip_h:
-            frame_block = cv2.flip(frame_block, 1)
-        elif args.flip_v:
-            frame_block = cv2.flip(frame_block, 0)
-
-        hsv = cv2.cvtColor(frame_block, cv2.COLOR_BGR2HSV)
-        display_block = frame_block.copy()
-        blocks = []
-        rings = []
-
-        if mode == MODE_RING:
-            # 圆环检测 + 中心数字 1/2/3 分类
-            rings = detect_rings(
-                frame_block, hsv,
-                min_radius=args.ring_min_radius,
-                max_radius=args.ring_max_radius,
-                min_color_area=args.ring_min_area,
-                param2=args.ring_param2,
-                digit_classifier=digit_classifier,
-                max_rings=3,
-                digit_min_conf=args.digit_min_conf,
-            )
-            draw_rings(display_block, rings)
-            target_ids = [str(r.digit_id) if r.digit_id in (1, 2, 3) else "?" for r in rings]
-            ring_desc = f" [{', '.join(target_ids)}]" if target_ids else ""
-            status = f"Mode: RING (black){ring_desc} | Rings: {len(rings)}"
-        else:
-            # 彩色物块检测（若任务码已确认，传入颜色集合作为深蓝/天蓝强先验）
-            active_target_colors = (
-                set(last_task_code.batch1_colors + last_task_code.batch2_colors)
-                if last_task_code.valid else None
-            )
-            blocks = detect_blocks(
-                hsv,
-                frame=frame_block,
-                target_colors=active_target_colors,
-                min_radius=args.block_min_radius,
-                max_radius=args.block_max_radius,
-                min_fill_ratio=args.block_min_fill,
-                min_circularity=args.block_min_circularity,
-                min_aspect_ratio=args.block_min_aspect,
-            )
-            draw_blocks(display_block, blocks)
-            status = f"Mode: BLOCK | Blocks: {len(blocks)}"
-
-        # 拼接底部状态栏（串口状态 + QR/广播/障碍物状态）
-        if sender and sender.link:
-            status += f" | Serial: {args.serial_port}"
-        elif not args.no_serial:
-            status += " | Serial: disconnected"
-        else:
-            status += " | Serial: off"
-
-        if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
-            status += f" | QR-Cam: OBSTACLE ({len(obstacles)})"
-        elif qr_active and not qr_confirmed:
-            status += f" | QR: scanning ({qr_match_count}/3)"
-        elif last_task_code.valid and now < qr_send_until:
-            remaining = qr_send_until - now
-            status += f" | TaskCode: broadcasting ({remaining:.1f}s left)"
-        elif last_task_code.valid:
-            status += f" | TaskCode: done ({last_task_code.raw})"
-        else:
-            status += " | QR: off"
-
-        draw_status(display_block, status)
-        cv2.imshow(WIN_BLOCK, display_block)
-
-        # 刷新全屏任务与夹爪状态面板
-        if task_display:
-            disp_frame = task_display.render_frame()
-            cv2.imshow(WIN_DISPLAY, disp_frame)
-
-        # ── D. 周期性广播任务码（广播窗口期内按 qr_send_interval 定时重发） ────
-        if sender and last_task_code.valid and now < qr_send_until:
-            if now - last_qr_send_time >= args.qr_send_interval:
-                sender.send_task_code(last_task_code)
-                last_qr_send_time = now
-
-        # ── E. 周期性串口上报检测结果（或无串口模式下打印终端日志） ─────────────
-        if now - last_send_time >= args.send_interval:
-            if sender:
-                # 即使无目标也固定发送 count=0 帧，充当心跳并清空下位机旧缓存
-                if mode == MODE_RING:
-                    sender.send_rings(rings)
-                else:
-                    sender.send_blocks(blocks)
-            else:
+            elif key == ord("m"):  # 手动切换物块 / 圆环检测模式
+                mode = MODE_BLOCK if mode == MODE_RING else MODE_RING
+                print(f"[key] Mode -> {'RING' if mode == MODE_RING else 'BLOCK'}")
+            elif key == ord("o"):  # 手动切换 QR 摄像头模式（QR / 障碍物）
+                qr_cam_mode = (
+                    QR_CAM_MODE_QR if qr_cam_mode == QR_CAM_MODE_OBSTACLE else QR_CAM_MODE_OBSTACLE
+                )
+                obstacles = []
+                print(
+                    f"[key] QR Cam Mode -> "
+                    f"{'OBSTACLE' if qr_cam_mode == QR_CAM_MODE_OBSTACLE else 'QR'}"
+                )
+            elif key == ord("r"):  # 手动触发二维码状态复位
+                print("[key] Manual QR reset triggered.")
+                trigger_qr_reset()
+            elif key == ord("p"):  # 立即向终端打印当前帧全部检测结果
                 if mode == MODE_RING:
                     if rings:
-                        desc_list = [
-                            f"Target #{r.digit_id}(conf={r.confidence:.2f})@({r.cx},{r.cy},r={r.radius})"
-                            if r.digit_id in (1, 2, 3) else f"Ring unknown@({r.cx},{r.cy},r={r.radius})"
-                            for r in rings
-                        ]
-                        print(f"[Vision RING] {len(rings)} ring(s): {', '.join(desc_list)}")
+                        print(f"[Current Detections: {len(rings)} Ring(s)]")
+                        for r in rings:
+                            target_str = f"Target #{r.digit_id} (conf={r.confidence:.2f})" if r.digit_id in (1, 2, 3) else "unknown digit"
+                            print(f"  ring [{r.color:5s}] {target_str:25s} center=({r.cx:4d},{r.cy:4d}) r={r.radius:3d}")
                     else:
-                        print("[Vision RING] 0 ring(s): none")
+                        print("  [Vision RING] No rings detected in current frame.")
                 else:
                     if blocks:
-                        desc_list = [f"{b.color}@({b.cx},{b.cy},r={b.radius})" for b in blocks]
-                        print(f"[Vision BLOCK] {len(blocks)} block(s): {', '.join(desc_list)}")
+                        print(f"[Current Detections: {len(blocks)} Block(s)]")
+                        for b in blocks:
+                            print(f"  block [{b.color:9s}] center=({b.cx:4d},{b.cy:4d}) r={b.radius:3d}")
                     else:
-                        print("[Vision BLOCK] 0 block(s): none")
-            # 若 QR 摄像头处于障碍物模式，同步上报分区 0x09 并打印障碍物详情
-            if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
-                if sender and obs_zones:
-                    for o in obstacles:
-                        if o.zone_id is not None and OBSTACLE_ZONE_MIN <= o.zone_id <= OBSTACLE_ZONE_MAX:
-                            sender.send_obstacle_zone(o.zone_id)
-                if obstacles:
-                    obs_desc = ", ".join(
-                        (f"[{o.zone_name or 'outside'}] " if obs_zones else "")
-                        + f"W={o.width} H={o.height} A={o.area:.0f} Base=({o.base_x},{o.base_y})"
-                        + (f" TD=({o.topdown_xy[0]:.0f},{o.topdown_xy[1]:.0f})" if o.topdown_xy else "")
-                        for o in obstacles
-                    )
-                    print(f"[Vision OBSTACLE] {len(obstacles)} obstacle(s): {obs_desc}")
-                else:
-                    print("[Vision OBSTACLE] 0 obstacle(s): none")
-            last_send_time = now
-
-        # ── F. 键盘交互调试快捷键处理 ──────────────────────────────────────────
-        key = cv2.waitKey(1) & 0xFF
-        if key == 27:          # ESC 退出主循环
-            break
-        elif key == ord("m"):  # 手动切换物块 / 圆环检测模式
-            mode = MODE_BLOCK if mode == MODE_RING else MODE_RING
-            print(f"[key] Mode -> {'RING' if mode == MODE_RING else 'BLOCK'}")
-        elif key == ord("o"):  # 手动切换 QR 摄像头模式（QR / 障碍物）
-            qr_cam_mode = (
-                QR_CAM_MODE_QR if qr_cam_mode == QR_CAM_MODE_OBSTACLE else QR_CAM_MODE_OBSTACLE
-            )
-            obstacles = []
-            print(
-                f"[key] QR Cam Mode -> "
-                f"{'OBSTACLE' if qr_cam_mode == QR_CAM_MODE_OBSTACLE else 'QR'}"
-            )
-        elif key == ord("r"):  # 手动触发二维码状态复位
-            print("[key] Manual QR reset triggered.")
-            trigger_qr_reset()
-        elif key == ord("p"):  # 立即向终端打印当前帧全部检测结果
-            if mode == MODE_RING:
-                if rings:
-                    print(f"[Current Detections: {len(rings)} Ring(s)]")
-                    for r in rings:
-                        target_str = f"Target #{r.digit_id} (conf={r.confidence:.2f})" if r.digit_id in (1, 2, 3) else "unknown digit"
-                        print(f"  ring [{r.color:5s}] {target_str:25s} center=({r.cx:4d},{r.cy:4d}) r={r.radius:3d}")
-                else:
-                    print("  [Vision RING] No rings detected in current frame.")
-            else:
-                if blocks:
-                    print(f"[Current Detections: {len(blocks)} Block(s)]")
-                    for b in blocks:
-                        print(f"  block [{b.color:9s}] center=({b.cx:4d},{b.cy:4d}) r={b.radius:3d}")
-                else:
-                    print("  [Vision BLOCK] No blocks detected in current frame.")
-            if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
-                if sender and obs_zones:
-                    for o in obstacles:
-                        if o.zone_id is not None and OBSTACLE_ZONE_MIN <= o.zone_id <= OBSTACLE_ZONE_MAX:
-                            sender.send_obstacle_zone(o.zone_id)
-                if obstacles:
-                    print(f"[Current Detections: {len(obstacles)} Obstacle(s)]")
-                    for idx, o in enumerate(obstacles, start=1):
-                        td_str = (
-                            f" td=({o.topdown_xy[0]:.1f},{o.topdown_xy[1]:.1f})"
-                            if o.topdown_xy else ""
-                        )
-                        print(f"  obstacle #{idx} {o.width}x{o.height} area={o.area:.0f} "
-                              f"base=({o.base_x},{o.base_y}){td_str}")
-                else:
-                    print("  [Vision OBSTACLE] No obstacles detected in current frame.")
-        elif key in (ord("1"), ord("+"), ord("=")):  # 抓取计数 +1
-            if task_display:
-                task_display.increment_pick(1)
-                print(f"[Key] Pick +1 -> Total: {task_display.pick_count}")
-        elif key in (ord("2"), ord("]")):            # 放置计数 +1
-            if task_display:
-                task_display.increment_place(1)
-                print(f"[Key] Place +1 -> Total: {task_display.place_count}")
-        elif key in (ord("3"), ord("-"), ord("_")):  # 抓取计数 -1
-            if task_display:
-                task_display.increment_pick(-1)
-                print(f"[Key] Pick -1 -> Total: {task_display.pick_count}")
-        elif key in (ord("4"), ord("[")):            # 放置计数 -1
-            if task_display:
-                task_display.increment_place(-1)
-                print(f"[Key] Place -1 -> Total: {task_display.place_count}")
-        elif key == ord("f"):                        # 切换全屏/窗口化状态监视器
-            if task_display:
-                task_display.fullscreen = not task_display.fullscreen
-                prop = cv2.WINDOW_FULLSCREEN if task_display.fullscreen else cv2.WINDOW_NORMAL
-                cv2.setWindowProperty(WIN_DISPLAY, cv2.WND_PROP_FULLSCREEN, prop)
-                if not task_display.fullscreen:
-                    cv2.resizeWindow(WIN_DISPLAY, 1280, 720)
-                print(f"[Key] Display Fullscreen -> {task_display.fullscreen}")
+                        print("  [Vision BLOCK] No blocks detected in current frame.")
+                if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
+                    if sender and obs_zones:
+                        for o in obstacles:
+                            if o.zone_id is not None and OBSTACLE_ZONE_MIN <= o.zone_id <= OBSTACLE_ZONE_MAX:
+                                sender.send_obstacle_zone(o.zone_id)
+                    if obstacles:
+                        print(f"[Current Detections: {len(obstacles)} Obstacle(s)]")
+                        for idx, o in enumerate(obstacles, start=1):
+                            td_str = (
+                                f" td=({o.topdown_xy[0]:.1f},{o.topdown_xy[1]:.1f})"
+                                if o.topdown_xy else ""
+                            )
+                            print(f"  obstacle #{idx} {o.width}x{o.height} area={o.area:.0f} "
+                                  f"base=({o.base_x},{o.base_y}){td_str}")
+                    else:
+                        print("  [Vision OBSTACLE] No obstacles detected in current frame.")
+            elif key in (ord("1"), ord("+"), ord("=")):  # 抓取计数 +1
+                pick_count = max(0, pick_count + 1)
+                sync_ui_displays()
+                print(f"[Key] Pick +1 -> Total: {pick_count}")
+            elif key in (ord("2"), ord("]")):            # 放置计数 +1
+                place_count = max(0, place_count + 1)
+                sync_ui_displays()
+                print(f"[Key] Place +1 -> Total: {place_count}")
+            elif key in (ord("3"), ord("-"), ord("_")):  # 抓取计数 -1
+                pick_count = max(0, pick_count - 1)
+                sync_ui_displays()
+                print(f"[Key] Pick -1 -> Total: {pick_count}")
+            elif key in (ord("4"), ord("[")):            # 放置计数 -1
+                place_count = max(0, place_count - 1)
+                sync_ui_displays()
+                print(f"[Key] Place -1 -> Total: {place_count}")
+            elif key == ord("f"):                        # 切换全屏/窗口化状态监视器
+                if task_display:
+                    task_display.fullscreen = not task_display.fullscreen
+                    prop = cv2.WINDOW_FULLSCREEN if task_display.fullscreen else cv2.WINDOW_NORMAL
+                    cv2.setWindowProperty(WIN_DISPLAY, cv2.WND_PROP_FULLSCREEN, prop)
+                    if not task_display.fullscreen:
+                        cv2.resizeWindow(WIN_DISPLAY, 1280, 720)
+                    print(f"[Key] Display Fullscreen -> {task_display.fullscreen}")
+    except KeyboardInterrupt:
+        print("\nInterrupted by user (Ctrl+C).")
 
     # ── 9. 退出清理：关闭串口、停止摄像头线程并销毁所有 OpenCV 窗口 ────────────
     if sender:
         sender.close()
+    if screen_display:
+        screen_display.close()
     if cam_qr and qr_active:
         cam_qr.stop()
     cam_block.stop()

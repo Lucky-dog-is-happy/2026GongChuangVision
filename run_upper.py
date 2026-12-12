@@ -7,31 +7,40 @@
     IPM 俯视区域判定、RDLC 串口双向通信、以及全屏任务码与夹爪计数状态监视窗口。
 
 默认配置说明（可被 `config.yaml` 与命令行参数依次覆盖）:
-  - QR 摄像头:        0 (若 config.yaml 指定则以配置为准)
-  - 物料/圆环摄像头:  /dev/video20 (或 /dev/video0)
-  - 串口设备:         /dev/ttyUSB0 或 /dev/ttyS1 (波特率 115200)
+  - QR 摄像头:        4 (若 config.yaml 指定则以配置为准)
+  - 物料/圆环摄像头:  /dev/video0
+  - 通信串口设备:     /dev/ttyS1 (波特率 115200)
+  - 串口屏显示:       默认开启（淘晶驰 USART HMI，/dev/ttyS3 @ 115200）
+  - 摄像头预览窗:     默认开启（显示 QR/障碍物 与 物料/圆环 双摄像头画面）
+  - HDMI 状态 UI:     默认关闭（不弹出全屏任务码看板；传入 --hdmi 或 --display 可开启）
   - 圆环检测类型:     仅检测黑色圆环并识别环内数字 1/2/3
-  - 状态监视窗口:     默认开启（全屏 12 位 4 组任务码 + 抓取/放置计数）
   - 任务码广播时长:   二维码确认后持续广播 5.0 秒（间隔 0.1 秒）
 
 使用示例 (CLI):
-  # 1. 最简默认启动（加载 config.yaml，开启摄像头、串口与全屏显示）：
+  # 1. 最简默认启动（默认开启双摄像头画面 + 串口屏，关闭 HDMI 状态看板 UI）：
   uv run python run_upper.py
 
-  # 2. 关闭全屏状态窗口（无头/性能模式，仅保留摄像头调试窗或用于精简输出）：
-  uv run python run_upper.py --no-display
+  # 2. 开启 HDMI 全屏任务状态看板 UI（同时保留双摄像头预览窗口）：
+  uv run python run_upper.py --hdmi
 
-  # 3. 禁用 QR 摄像头（单目模式：仅运行物料/圆环摄像头 + 串口通信）：
+  # 3. 开启 HDMI 状态看板 UI，但改为 1280x720 窗口模式：
+  uv run python run_upper.py --hdmi --no-fullscreen
+
+  # 4. 禁用串口屏（或指定串口屏设备与波特率）：
+  uv run python run_upper.py --no-screen
+  uv run python run_upper.py --screen-port /dev/ttyS3 --screen-baudrate 115200
+
+  # 5. 禁用 QR 摄像头（单目模式：仅运行物料/圆环摄像头 + 串口通信）：
   uv run python run_upper.py --no-qr
 
-  # 4. 自定义双摄像头设备与串口端口，并接入 IPM 标定与赛道分区：
+  # 6. 自定义双摄像头设备与串口端口，并接入 IPM 标定与赛道分区：
   uv run python run_upper.py --qr-camera 0 --block-camera /dev/video20 --serial-port /dev/ttyUSB0 --calib ipm_calibration.json --zones track_zones.yaml
 
-  # 5. 列出当前系统所有可用串口并退出：
+  # 7. 列出当前系统所有可用串口并退出：
   uv run python run_upper.py --list-ports
 
-  # 6. 纯本地视觉联调（不打开串口，检测结果打印到终端）：
-  uv run python run_upper.py --no-serial
+  # 8. 纯本地视觉联调（不打开通信串口，开启 HDMI 预览窗口）：
+  uv run python run_upper.py --no-serial --hdmi
 """
 
 # ── 标准库导入 ────────────────────────────────────────────────────────────────

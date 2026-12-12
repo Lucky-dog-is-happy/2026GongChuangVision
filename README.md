@@ -71,42 +71,42 @@ uv sync
 ### 1. 常用模式快速指令
 
 #### 场景 A：默认标准实机启动（比赛/全功能联调）
-启用双摄像头（QR码扫描 `4` + `/dev/video0` 物料相机）、串口通信（`/dev/ttyS1` 115200）以及全屏大屏 UI 状态显示：
+启用双摄像头（QR码扫描 `4` + `/dev/video0` 物料相机，**默认显示双摄像头预览画面**）、下位机串口通信（`/dev/ttyS1` 115200）以及**淘晶驰串口屏显示（`/dev/ttyS3` 115200）**，**HDMI 全屏任务状态 UI 看板默认关闭**：
 ```bash
 uv run python run_upper.py
 ```
 
-#### 场景 B：单摄像头物料/黑环模式（跳过二维码）
+#### 场景 B：开启 HDMI 全屏状态 UI 看板（外接大屏调试）
+若需要额外在 HDMI 显示器上弹出全屏任务码与抓取/放置状态看板（`Task & Gripper Status Monitor`），可传入 `--hdmi`（或 `--display`）：
+```bash
+# 开启完整 HDMI 状态看板 UI（全屏）
+uv run python run_upper.py --hdmi
+
+# 开启 HDMI 状态看板 UI，但改为 1280×720 窗口化
+uv run python run_upper.py --hdmi --no-fullscreen
+```
+
+#### 场景 C：单摄像头物料/黑环模式（跳过二维码）
 仅使用物料相机与串口（用于小车出发后阶段，或单目小车测试）：
 ```bash
 uv run python run_upper.py --no-qr
 ```
 
-#### 场景 C：纯黑环与数字识别测试（自适应小半径 r>=60）
+#### 场景 D：纯黑环与数字识别测试（自适应小半径 r>=60）
 强制初始处于圆环识别模式，自动检测最多 3 个黑环并定向识别内部数字 1、2、3：
 ```bash
-# 桌面单目免串口快速验证
-uv run python run_upper.py --mode ring --no-qr --no-serial --no-display --block-camera 0
+# 桌面单目免串口快速验证（开启 HDMI 预览）
+uv run python run_upper.py --mode ring --no-qr --no-serial --no-screen --hdmi --block-camera 0
 
 # 实机全功能黑环测试
 uv run python run_upper.py --mode ring
 ```
 
-#### 场景 D：离线视觉算法调试（无串口硬件模式）
-在电脑前插普通免驱 USB 摄像头进行物料/圆环识别算法调试，不连接串口硬件：
+#### 场景 E：离线视觉算法调试（无串口硬件模式）
+在电脑前插普通免驱 USB 摄像头进行物料/圆环识别算法调试，不连接串口硬件并开启 HDMI 画面：
 ```bash
-uv run python run_upper.py --no-serial --block-camera 0 --qr-camera 1
+uv run python run_upper.py --no-serial --no-screen --hdmi --block-camera 0 --qr-camera 1
 ```
-
-#### 场景 E：轻量/窗口化模式（低算力平台或开发调试）
-- **窗口化运行监控屏**（不占满屏幕，方便看终端输出与 OpenCV 画面）：
-  ```bash
-  uv run python run_upper.py --no-fullscreen
-  ```
-- **完全关闭大屏 UI**（仅保留 OpenCV 画面，极简性能模式）：
-  ```bash
-  uv run python run_upper.py --no-display
-  ```
 
 #### 场景 F：自定义端口与参数配置
 指定实际绑定的摄像头节点号、串口波特率、以及二维码广播持续时间：
@@ -184,8 +184,12 @@ uv run python run_upper.py --list-ports
 | `--ring-param2` | `0.62` | float | 霍夫圆变换圆度/完美度阈值（HOUGH_GRADIENT_ALT，0.0~1.0） |
 | `--digit-min-conf` | `0.55` | float | 环内数字识别置信度底线门槛（低于该值不作为有效环目标上报） |
 | `--flip-h` / `--flip-v` | `False` | bool | 水平或垂直翻转物料摄像头画面 |
-| `--no-display` | `False` | bool | 关闭全屏任务码与机械臂抓取/放置监控屏 |
-| `--no-fullscreen` | `False` | bool | 将监控屏以 1280×720 窗口化模式运行 |
+| `--hdmi` / `--display` | `False` | bool | 开启 HDMI 全屏任务码与机械臂抓取/放置状态看板 UI（默认关闭） |
+| `--no-display` / `--no-hdmi` | `True` | bool | 关闭 HDMI 状态看板 UI（默认状态，仅保留双摄像头画面与串口屏） |
+| `--no-fullscreen` | `False` | bool | 开启 `--hdmi` 时，将监控屏以 1280×720 窗口化模式运行 |
+| `--screen-port` | `/dev/ttyS3` | str | 淘晶驰串口屏独立串口设备路径 |
+| `--screen-baudrate` | `115200` | int | 串口屏通信波特率 |
+| `--no-screen` | `False` | bool | 禁用串口屏直连输出 |
 
 ---
 
