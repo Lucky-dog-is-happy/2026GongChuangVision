@@ -1,0 +1,5 @@
+# 仅在训练机 (如带 NVIDIA GPU 的开发机) 使用独立虚拟环境安装，车端运行无需安装！
+ultralytics>=8.3.0
+onnx>=1.16.0
+onnxslim>=0.1.34
+opencv-python>=5.0.0

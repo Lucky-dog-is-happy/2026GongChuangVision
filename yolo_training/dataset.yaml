@@ -1,0 +1,20 @@
+# Ultralytics YOLO 数据集配置 (工创赛 6 色物块检测)
+# 类别编号 (0-indexed) 与上位机 COLOR_MAP (1-indexed) 严格对应:
+#   0 -> "1": red (红)
+#   1 -> "2": yellow (黄)
+#   2 -> "3": blue (深蓝)
+#   3 -> "4": green (绿)
+#   4 -> "5": black (黑)
+#   5 -> "6": sky-blue (浅蓝)
+
+path: ./dataset
+train: images/train
+val: images/val
+
+names:
+  0: "1"
+  1: "2"
+  2: "3"
+  3: "4"
+  4: "5"
+  5: "6"

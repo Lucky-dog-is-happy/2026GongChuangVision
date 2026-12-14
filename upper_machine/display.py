@@ -3,18 +3,24 @@
 import cv2
 import numpy as np
 
-from .config import BlockInfo, RingInfo, TaskCode, COLOR_MAP, COLOR_HSV, RING_HSV
+from .config import BlockInfo, RingInfo, TaskCode, COLOR_MAP, COLOR_BGR
 
 
 def draw_blocks(display: np.ndarray, blocks: list[BlockInfo]) -> None:
     for b in blocks:
-        cfg = COLOR_HSV.get(b.color, COLOR_HSV["red"])
-        bgr = cfg["bgr"]
-        cv2.circle(display, (b.cx, b.cy), b.radius, bgr, 2)
+        bgr = COLOR_BGR.get(b.color, COLOR_BGR["red"])
+        if b.box is not None:
+            x1, y1, x2, y2 = b.box
+            cv2.rectangle(display, (x1, y1), (x2, y2), bgr, 2)
+            label = f"{b.color} {b.conf:.2f} ({b.cx},{b.cy}) r={b.radius}"
+            cv2.putText(display, label, (x1, max(15, y1 - 6)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, bgr, 1)
+        else:
+            cv2.circle(display, (b.cx, b.cy), b.radius, bgr, 2)
+            label = f"{b.color} ({b.cx},{b.cy}) r={b.radius}"
+            cv2.putText(display, label, (b.cx - b.radius, max(15, b.cy - b.radius - 5)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, bgr, 1)
         cv2.circle(display, (b.cx, b.cy), 3, bgr, -1)
-        label = f"{b.color} ({b.cx},{b.cy}) r={b.radius}"
-        cv2.putText(display, label, (b.cx - b.radius, b.cy - b.radius - 5),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, bgr, 1)
 
 
 def draw_rings(display: np.ndarray, rings: list[RingInfo]) -> None:

@@ -15,6 +15,20 @@ env/
 *.7z
 *.tar.*
 *.pdf
+!docs/yolo_block_training_tutorial.pdf
+
+# YOLO training artifacts & dataset images/labels
+.venv-train/
+yolo_training/runs/
+yolo_training/*.pt
+yolo_training/*.onnx
+yolo_training/dataset/images/**/*
+!yolo_training/dataset/images/**/.gitkeep
+yolo_training/dataset/labels/**/*
+!yolo_training/dataset/labels/**/.gitkeep
+yolo_training/raw_capture/**/*
+!yolo_training/raw_capture/.gitkeep
+upper_machine/models/*.bak
 
 # External references & hardware vendor libraries
 RCS_Robot_Upper/

@@ -35,8 +35,17 @@ os.environ["QT_LOGGING_RULES"] = "qt.qpa.fonts.warning=false"
 import cv2
 
 from .camera import ThreadedCamera
-from .config import TaskCode
-from .detection import detect_blocks, detect_rings
+from .config import (
+    BLOCK_MAX_CY,
+    MAX_BLOCK_RADIUS,
+    MIN_BLOCK_RADIUS,
+    TaskCode,
+    YOLO_CONF_THRESH,
+    YOLO_INPUT_SIZE,
+    YOLO_IOU_THRESH,
+    YOLO_MODEL_PATH,
+)
+from .detection import detect_rings
 from .digit import DigitClassifier
 from .display import draw_blocks, draw_rings, draw_status, draw_task_code
 from .qr_code import init_qr_detector, parse_task_code
@@ -46,6 +55,7 @@ from .serial_comm import (
     SerialSender,
 )
 from .status_display import TaskDisplay
+from .yolo_block import YoloBlockDetector
 
 
 def parse_camera_src(val: str) -> int | str:
@@ -90,12 +100,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=["block", "ring"], default="block",
                         help="Initial detection mode (lower board overrides via serial)")
 
-    # Block detection params
-    parser.add_argument("--block-min-radius", type=int, default=20)
-    parser.add_argument("--block-max-radius", type=int, default=150)
-    parser.add_argument("--block-min-circularity", type=float, default=0.55)
-    parser.add_argument("--block-min-fill", type=float, default=0.54)
-    parser.add_argument("--block-min-aspect", type=float, default=0.60)
+    # Block detection params (YOLO ONNX)
+    parser.add_argument("--yolo-model", type=str, default=str(YOLO_MODEL_PATH),
+                        help="Path to YOLO ONNX model for block detection")
+    parser.add_argument("--yolo-conf", type=float, default=YOLO_CONF_THRESH,
+                        help="YOLO confidence threshold (default 0.35)")
+    parser.add_argument("--yolo-iou", type=float, default=YOLO_IOU_THRESH,
+                        help="YOLO NMS IoU threshold (default 0.45)")
+    parser.add_argument("--yolo-imgsz", type=int, default=YOLO_INPUT_SIZE,
+                        help="YOLO square input size (default 320)")
+    parser.add_argument("--block-min-radius", type=int, default=MIN_BLOCK_RADIUS)
+    parser.add_argument("--block-max-radius", type=int, default=MAX_BLOCK_RADIUS)
+    parser.add_argument("--block-max-cy", type=int, default=BLOCK_MAX_CY,
+                        help="Bottom y-cutoff at 480p to ignore chassis shadow (0=disabled)")
 
     # Black Ring detection params
     parser.add_argument("--ring-min-radius", type=int, default=25,
@@ -183,7 +200,16 @@ def main(argv: list[str] | None = None):
     else:
         print("Serial disabled.")
 
-    # ── Digit classifier for ring-digit association ─────────────────────────
+    # ── Block YOLO detector & Ring digit classifier ─────────────────────────
+    block_detector = YoloBlockDetector(
+        model_path=args.yolo_model,
+        conf=args.yolo_conf,
+        iou=args.yolo_iou,
+        input_size=args.yolo_imgsz,
+        min_radius=args.block_min_radius,
+        max_radius=args.block_max_radius,
+        max_cy=args.block_max_cy,
+    )
     digit_classifier = DigitClassifier()
 
     # ── Windows & Display Setup ───────────────────────────────────────────────
@@ -351,12 +377,12 @@ def main(argv: list[str] | None = None):
         elif args.flip_v:
             frame_block = cv2.flip(frame_block, 0)
 
-        hsv = cv2.cvtColor(frame_block, cv2.COLOR_BGR2HSV)
         display_block = frame_block.copy()
         blocks = []
         rings = []
 
         if mode == MODE_RING:
+            hsv = cv2.cvtColor(frame_block, cv2.COLOR_BGR2HSV)
             rings = detect_rings(
                 frame_block, hsv,
                 min_radius=args.ring_min_radius,
@@ -376,18 +402,12 @@ def main(argv: list[str] | None = None):
                 set(last_task_code.batch1_colors + last_task_code.batch2_colors)
                 if last_task_code.valid else None
             )
-            blocks = detect_blocks(
-                hsv,
-                frame=frame_block,
+            blocks = block_detector.detect(
+                frame_block,
                 target_colors=active_target_colors,
-                min_radius=args.block_min_radius,
-                max_radius=args.block_max_radius,
-                min_fill_ratio=args.block_min_fill,
-                min_circularity=args.block_min_circularity,
-                min_aspect_ratio=args.block_min_aspect,
             )
             draw_blocks(display_block, blocks)
-            status = f"Mode: BLOCK | Blocks: {len(blocks)}"
+            status = f"Mode: BLOCK (YOLO) | Blocks: {len(blocks)}"
 
         # Serial status indicator
         if sender and sender.link:
