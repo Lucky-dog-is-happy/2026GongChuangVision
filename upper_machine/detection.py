@@ -1,18 +1,32 @@
-"""Black ring detection algorithms."""
+"""黑色圆环与数字联合识别算法模块（另含掩模调试工具辅助函数，物块主检测已由 YOLO 接管）。"""
 
 import cv2
 import numpy as np
 
-from .config import RING_HSV, RING_BAND_INNER, RingInfo
+from .config import (
+    COLOR_NAME_TO_ID, RING_HSV, RING_BAND_INNER,
+    BLACK_VEHICLE_CUTOFF_Y, BLACK_CORE_V_MAX, BLACK_CORE_RATIO_MIN,
+    BLACK_MIN_ASPECT_RATIO, BLACK_MIN_FILL_RATIO, BLACK_MIN_SOLIDITY, BLACK_MIN_CIRC_APPROX,
+    BlockInfo, RingInfo,
+)
 from .digit import (
     DigitClassifier, extract_digit_scores_from_ring, match_rings_to_digits,
 )
 
 
 def clean_mask(mask: np.ndarray, kernel_size: tuple[int, int] = (5, 5)) -> np.ndarray:
-    """Apply morphological open and close to a binary mask."""
+    """对二值掩码执行形态学开运算与闭运算，消除孤立噪点并填补内部孔洞。
+
+    参数:
+        mask (np.ndarray): 输入单通道二值掩码图像（0/255）。
+        kernel_size (tuple[int, int]): 椭圆结构核尺寸 `(宽, 高)`，默认 `(5, 5)`。
+
+    返回值:
+        np.ndarray: 形态学平滑滤波后的二值掩码。
+    """
     if kernel_size[0] > 1 and kernel_size[1] > 1:
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, kernel_size)
+        # 先开运算去毛刺噪点，再闭运算填补反光穿孔
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
     return mask
@@ -20,14 +34,298 @@ def clean_mask(mask: np.ndarray, kernel_size: tuple[int, int] = (5, 5)) -> np.nd
 
 def get_mask(hsv: np.ndarray, lower: np.ndarray, upper: np.ndarray,
              kernel_size: tuple[int, int] = (5, 5)) -> np.ndarray:
-    """Create a cleaned binary mask from HSV range."""
+    """按指定 HSV 上下界提取二值掩码并自动执行形态学去噪。
+
+    参数:
+        hsv (np.ndarray): 输入 HSV 格式图像。
+        lower (np.ndarray): `[H_min, S_min, V_min]` 下界数组。
+        upper (np.ndarray): `[H_max, S_max, V_max]` 上界数组。
+        kernel_size (tuple[int, int]): 滤波核大小，默认 `(5, 5)`。
+
+    返回值:
+        np.ndarray: 清洗后的二值掩码图像。
+    """
     mask = cv2.inRange(hsv, lower, upper)
     return clean_mask(mask, kernel_size)
 
 
+def _dedup_mask_blocks(blocks: list[BlockInfo], tolerance: int = 20) -> list[BlockInfo]:
+    """对掩模调试工具输出的重叠候选框去重（保留半径最大者）。"""
+    remaining = list(blocks)
+    result = []
+    while remaining:
+        target = remaining[0]
+        group = [b for b in remaining
+                 if (b.cx - target.cx) ** 2 + (b.cy - target.cy) ** 2 <= tolerance ** 2]
+        result.append(max(group, key=lambda b: b.radius))
+        remaining = [b for b in remaining
+                     if (b.cx - target.cx) ** 2 + (b.cy - target.cy) ** 2 > tolerance ** 2]
+    return result
+
+
+def _classify_blue_block(
+    hsv: np.ndarray,
+    frame: np.ndarray | None,
+    cx: float,
+    cy: float,
+    r: float,
+    target_colors: set[int] | list[int] | None,
+    sample_bgr: np.ndarray | None,
+) -> tuple[str, np.ndarray | None]:
+    """结合任务码先验与核心区 RGB/HSV 均值判定深蓝(blue)或天蓝(sky-blue)。"""
+    has_blue = target_colors is not None and 3 in target_colors
+    has_skyblue = target_colors is not None and 6 in target_colors
+
+    if has_blue and not has_skyblue:
+        return "blue", sample_bgr
+    if has_skyblue and not has_blue:
+        return "sky-blue", sample_bgr
+
+    c_mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    cv2.circle(c_mask, (int(cx), int(cy)), max(4, int(r * 0.5)), 255, -1)
+    if frame is not None:
+        mean_b, mean_g, mean_r = cv2.mean(frame, mask=c_mask)[:3]
+    else:
+        if sample_bgr is None:
+            sample_bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        mean_b, mean_g, mean_r = cv2.mean(sample_bgr, mask=c_mask)[:3]
+    mean_h, _mean_s, _mean_v = cv2.mean(hsv, mask=c_mask)[:3]
+
+    # 1. 常规深蓝：绿通道极低 (G<=50) 或 蓝绿比极高 (B/G>=2.0) 或 色相纯正 (H>=113)
+    # 2. 强光过曝反光工况 (如 digits_17~19)：深蓝色相靠蓝 H>=107.5 且 R>=65
+    bg_ratio = mean_b / (mean_g + 1e-5)
+    if bg_ratio >= 2.0 or mean_g <= 50 or mean_h >= 113:
+        return "blue", sample_bgr
+    if mean_h >= 107.5 and mean_r >= 65:
+        return "blue", sample_bgr
+    return "sky-blue", sample_bgr
+
+
+def _filter_standard_contours(
+    contours,
+    min_radius: int,
+    max_radius: int,
+    min_fill_ratio: float,
+    min_circularity: float,
+    min_aspect_ratio: float,
+    max_cy: float | None = None,
+) -> list[tuple[np.ndarray, float, float, float]]:
+    """按面积、半径、长宽比、填充度与圆度筛选常规彩色物块轮廓。"""
+    accepted: list[tuple[np.ndarray, float, float, float]] = []
+    min_area = np.pi * min_radius * min_radius
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < min_area:
+            continue
+        (cx, cy), r = cv2.minEnclosingCircle(cnt)
+        if r < min_radius or r > max_radius:
+            continue
+        if max_cy is not None and cy > max_cy:
+            continue
+
+        _x, _y, w, h = cv2.boundingRect(cnt)
+        if max(w, h) == 0:
+            continue
+        aspect_ratio = min(w, h) / max(w, h)
+        if aspect_ratio < min_aspect_ratio:
+            continue
+
+        circle_area = np.pi * (r ** 2)
+        fill_ratio = area / circle_area if circle_area > 0 else 0
+        if fill_ratio < min_fill_ratio:
+            continue
+
+        perimeter = cv2.arcLength(cnt, True)
+        if perimeter <= 0:
+            continue
+        circularity = (4 * np.pi * area) / (perimeter ** 2)
+        if circularity < min_circularity:
+            continue
+
+        accepted.append((cnt, cx, cy, r))
+    return accepted
+
+
+def _filter_black_contours(
+    hsv: np.ndarray,
+    contours,
+    min_radius: int,
+    max_radius: int,
+    max_cy: float | None = 350,
+) -> list[tuple[np.ndarray, float, float, float]]:
+    """按黑色物块几何特征、多边形圆度/实心度及核心区亮度校验筛选轮廓。"""
+    accepted: list[tuple[np.ndarray, float, float, float]] = []
+    min_area = np.pi * min_radius * min_radius
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < min_area:
+            continue
+        (cx, cy), r = cv2.minEnclosingCircle(cnt)
+        if r < min_radius or r > max_radius:
+            continue
+        if max_cy is not None and cy > max_cy:
+            continue
+
+        _x, _y, w, h = cv2.boundingRect(cnt)
+        if max(w, h) == 0:
+            continue
+        aspect_ratio = min(w, h) / max(w, h)
+        if aspect_ratio < BLACK_MIN_ASPECT_RATIO:
+            continue
+
+        circle_area = np.pi * (r ** 2)
+        fill_ratio = area / circle_area if circle_area > 0 else 0
+        if fill_ratio < BLACK_MIN_FILL_RATIO:
+            continue
+
+        # 针对黑色边缘毛刺，利用多边形拟合后的周长评估圆度与凸包实心度
+        perim = cv2.arcLength(cnt, True)
+        if perim <= 0:
+            continue
+        approx = cv2.approxPolyDP(cnt, 0.015 * perim, True)
+        perim_approx = cv2.arcLength(approx, True)
+        circ_approx = (4 * np.pi * area) / (perim_approx ** 2) if perim_approx > 0 else 0
+
+        hull = cv2.convexHull(cnt)
+        hull_area = cv2.contourArea(hull)
+        solidity = area / hull_area if hull_area > 0 else 0
+
+        if circ_approx < BLACK_MIN_CIRC_APPROX and solidity < BLACK_MIN_SOLIDITY:
+            continue
+
+        # 核心区实心度校验（排除空心黑环与浅色底面）
+        c_mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+        cv2.circle(c_mask, (int(cx), int(cy)), max(4, int(r * 0.5)), 255, -1)
+        mean_v = cv2.mean(hsv[:, :, 2], mask=c_mask)[0]
+        core_pixels = hsv[:, :, 2][c_mask > 0]
+        core_black_ratio = float(np.mean(core_pixels <= 70))
+
+        if core_black_ratio < BLACK_CORE_RATIO_MIN or mean_v > BLACK_CORE_V_MAX:
+            continue
+
+        accepted.append((cnt, cx, cy, r))
+    return accepted
+
+
+def extract_block_masks_with_hsv(
+    hsv: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    *,
+    lower2: np.ndarray | None = None,
+    upper2: np.ndarray | None = None,
+    frame: np.ndarray | None = None,
+    logic_mode: str = "standard",
+    color_name: str = "custom",
+    target_colors: set[int] | list[int] | None = None,
+    min_radius: int = 20,
+    max_radius: int = 150,
+    min_fill_ratio: float = 0.54,
+    min_circularity: float = 0.55,
+    min_aspect_ratio: float = 0.60,
+    kernel_size: tuple[int, int] = (5, 5),
+    use_black_cutoff: bool = True,
+    max_cy: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, list[BlockInfo]]:
+    """使用自定义 HSV 阈值生成纯 HSV 二值掩模及结合 upper_machine 物块识别逻辑的掩模。
+
+    参数:
+        hsv (np.ndarray): 输入 HSV 图像。
+        lower (np.ndarray): 主 HSV 下界 `[H, S, V]`。
+        upper (np.ndarray): 主 HSV 上界 `[H, S, V]`。
+        lower2 / upper2 (np.ndarray | None): 可选第二段 HSV 上下界（如红色跨越 H=0/180 边界）。
+        frame (np.ndarray | None): 可选原始 BGR 图像（供蓝色二级分类采样）。
+        logic_mode (str): 物块筛选逻辑分支，`'standard'`、`'blue'` 或 `'black'`。
+        color_name (str): 默认标注颜色名。
+        target_colors: 可选任务码先验颜色集合（仅 `'blue'` 模式有效）。
+        min_radius / max_radius / min_fill_ratio / min_circularity / min_aspect_ratio: 几何约束参数。
+        kernel_size (tuple[int, int]): 形态学开闭运算核大小，默认 `(5, 5)`。
+        use_black_cutoff (bool): `'black'` 模式下是否启用底盘阴影 Y 截断。
+        max_cy (float | None): 可选圆心 Y 坐标上限覆盖；未传入时 `'blue'`/`'black'` 默认 350，`'standard'` 不限制。
+
+    返回值:
+        tuple[np.ndarray, np.ndarray, list[BlockInfo]]:
+            `(hsv_mask, logic_mask, blocks)`，分别为纯 HSV 阈值掩模、经过物块识别逻辑筛选后的二值掩模，以及检测结果列表。
+    """
+    lower_arr = np.asarray(lower, dtype=np.uint8)
+    upper_arr = np.asarray(upper, dtype=np.uint8)
+    hsv_mask = cv2.inRange(hsv, lower_arr, upper_arr)
+    if lower2 is not None and upper2 is not None:
+        mask2 = cv2.inRange(hsv, np.asarray(lower2, dtype=np.uint8), np.asarray(upper2, dtype=np.uint8))
+        hsv_mask = cv2.bitwise_or(hsv_mask, mask2)
+
+    work_mask = hsv_mask.copy()
+    if logic_mode == "black" and use_black_cutoff:
+        cutoff_y = int(BLACK_VEHICLE_CUTOFF_Y * hsv.shape[0] / 480.0)
+        work_mask[cutoff_y:, :] = 0
+
+    work_mask = clean_mask(work_mask, kernel_size)
+    contours, _ = cv2.findContours(work_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    if logic_mode == "black":
+        cy_limit = 350 if max_cy is None else max_cy
+        accepted = _filter_black_contours(
+            hsv, contours, min_radius=min_radius, max_radius=max_radius, max_cy=cy_limit,
+        )
+    elif logic_mode == "blue":
+        cy_limit = 350 if max_cy is None else max_cy
+        accepted = _filter_standard_contours(
+            contours,
+            min_radius=min_radius,
+            max_radius=max_radius,
+            min_fill_ratio=min_fill_ratio,
+            min_circularity=min_circularity,
+            min_aspect_ratio=min_aspect_ratio,
+            max_cy=cy_limit,
+        )
+    elif logic_mode == "standard":
+        accepted = _filter_standard_contours(
+            contours,
+            min_radius=min_radius,
+            max_radius=max_radius,
+            min_fill_ratio=min_fill_ratio,
+            min_circularity=min_circularity,
+            min_aspect_ratio=min_aspect_ratio,
+            max_cy=max_cy,
+        )
+    else:
+        raise ValueError(f"Unsupported logic_mode: {logic_mode!r}")
+
+    logic_mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+    blocks: list[BlockInfo] = []
+    sample_bgr = None
+
+    for cnt, cx, cy, r in accepted:
+        cv2.drawContours(logic_mask, [cnt], -1, 255, thickness=cv2.FILLED)
+        if logic_mode == "blue":
+            final_name, sample_bgr = _classify_blue_block(
+                hsv, frame, cx, cy, r, target_colors, sample_bgr,
+            )
+        elif logic_mode == "black":
+            final_name = "black"
+        else:
+            final_name = color_name
+        color_id = COLOR_NAME_TO_ID.get(final_name, 0)
+        blocks.append(BlockInfo(
+            color=final_name, color_id=color_id,
+            cx=int(cx), cy=int(cy), radius=int(r),
+        ))
+
+    if len(blocks) > 1:
+        blocks = _dedup_mask_blocks(blocks, tolerance=20)
+
+    return hsv_mask, logic_mask, blocks
 def dedup_concentric_circles(circles: list[tuple[int, int, int]],
                              tolerance: int = 25) -> list[tuple[int, int, int]]:
-    """Keep only the largest circle from each group of concentric detections."""
+    """对同心圆检测结果进行去重，每组近心圆仅保留半径最大的一环。
+
+    参数:
+        circles (list[tuple[int, int, int]]): 圆元组 `(cx, cy, r)` 列表。
+        tolerance (int): 判定同心的 X/Y 最大像素偏差，默认 25。
+
+    返回值:
+        list[tuple[int, int, int]]: 去重后的 `(cx, cy, r)` 列表。
+    """
     remaining = list(circles)
     result = []
     while remaining:
@@ -46,14 +344,29 @@ def detect_rings(frame: np.ndarray, hsv: np.ndarray,
                  digit_classifier: DigitClassifier | None = None,
                  max_rings: int = 3,
                  digit_min_conf: float = 0.55) -> list[RingInfo]:
-    """Detect black circular rings on the ground and classify inner digits (1, 2, 3).
+    """检测地面黑色圆环并识别圆环中心区域的数字（1、2、3）。
 
-    Pipeline:
-      1. Detect black circular rings using HoughCircles ALT + black annulus verification.
-      2. Keep up to max_rings valid ring candidates (sorted by detected radius/area).
-      3. For each ring candidate, inspect the inner core region for digits 1, 2, 3.
-      4. Globally match digits 1, 2, 3 to rings without conflicts (each digit unique).
+    处理管线:
+        1. 对灰度图像高斯滤波后使用 `HOUGH_GRADIENT_ALT` 检测圆候选并同心去重；
+        2. 验证圆周环形带 `[0.7*r, r]` 内是否具备足够的黑色像素面积；
+        3. 保留半径最大的前 `max_rings` 个候选圆环；
+        4. 对每个圆环中心提取数字置信度得分，并执行全局无冲突分配（1/2/3 唯一匹配）。
+
+    参数:
+        frame (np.ndarray): 原始 BGR 图像。
+        hsv (np.ndarray): 对应 HSV 图像。
+        min_radius (int): 允许的最小圆环半径（像素）。
+        max_radius (int): 允许的最大圆环半径（像素）。
+        min_color_area (int): 环带内最小黑色像素面积上限。
+        param2 (float): `HOUGH_GRADIENT_ALT` 的圆度完美度阈值（0~1），默认 0.62。
+        digit_classifier (DigitClassifier | None): 数字分类器实例；为 None 时不输出目标。
+        max_rings (int): 单帧最多保留参与数字识别的候选环数量，默认 3。
+        digit_min_conf (float): 数字分配的最小置信度门限，默认 0.55。
+
+    返回值:
+        list[RingInfo]: 仅包含成功分配到有效数字 1/2/3 的圆环对象列表。
     """
+    # ── 1. 灰度高斯降噪与 HoughCircles ALT 圆检测 ──
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     gauss = cv2.GaussianBlur(gray, (3, 3), 0)
     circles = cv2.HoughCircles(
@@ -64,11 +377,12 @@ def detect_rings(frame: np.ndarray, hsv: np.ndarray,
     if circles is None:
         return []
 
+    # 圆参数四舍五入并执行同心圆去重
     circles = np.round(circles.reshape((-1, 3))).astype(int)
     dedup_tol = max(10, int(min_radius * 0.4))
     circles = dedup_concentric_circles([(int(c[0]), int(c[1]), int(c[2])) for c in circles], tolerance=dedup_tol)
 
-    # Direct black mask for ring verification (use gentler (3,3) kernel to protect thin lines)
+    # ── 2. 构造黑色环带掩码（使用较柔和的 3x3 核以保护细环线条） ──
     black_cfg = RING_HSV["black"]
     black_mask = get_mask(hsv, black_cfg["lower"], black_cfg["upper"], kernel_size=(3, 3))
 
@@ -80,7 +394,7 @@ def detect_rings(frame: np.ndarray, hsv: np.ndarray,
         if x2 <= x1 or y2 <= y1:
             continue
 
-        # Annulus band mask between RING_BAND_INNER*r and r
+        # 构造 [RING_BAND_INNER*r, r] 的环形带 ROI 掩码
         band = np.zeros(gray.shape, np.uint8)
         cv2.circle(band, (cx, cy), r, 255, -1)
         cv2.circle(band, (cx, cy), max(1, int(r * RING_BAND_INNER)), 0, -1)
@@ -88,8 +402,7 @@ def detect_rings(frame: np.ndarray, hsv: np.ndarray,
 
         black_area = int(cv2.countNonZero(cv2.bitwise_and(black_mask[y1:y2, x1:x2], band_roi)))
 
-        # Adaptive area requirement: thin ring lines scale with circumference (~2*pi*r).
-        # Capped by min_color_area so small circles (r < 90) are not unfairly dropped.
+        # 自适应面积门限：细圆环像素数大致正比于周长 (~2*pi*r)，并受 min_color_area 封顶保护小圆环
         adaptive_threshold = max(15, int(2 * np.pi * r * 0.22))
         effective_min_area = min(min_color_area, adaptive_threshold)
         if black_area < effective_min_area:
@@ -100,11 +413,11 @@ def detect_rings(frame: np.ndarray, hsv: np.ndarray,
     if not candidates:
         return []
 
-    # Sort candidates by radius (or black area) and keep up to max_rings
+    # ── 3. 按半径降序截取前 max_rings 个候选环 ──
     candidates.sort(key=lambda c: c[2], reverse=True)
     selected = candidates[:max_rings]
 
-    # Inspect inner core for digits 1, 2, 3 if classifier provided
+    # ── 4. 抽取环内数字得分并执行全局互斥匹配 ──
     if digit_classifier is not None:
         scores_list = [
             extract_digit_scores_from_ring(frame, cx, cy, r, digit_classifier)
@@ -114,6 +427,7 @@ def detect_rings(frame: np.ndarray, hsv: np.ndarray,
     else:
         assigned_ids = [5] * len(selected)
 
+    # ── 5. 过滤仅保留成功识别出数字 1/2/3 的有效目标圆环 ──
     rings = []
     for idx, (cx, cy, r, _) in enumerate(selected):
         target_id = assigned_ids[idx]
@@ -127,7 +441,7 @@ def detect_rings(frame: np.ndarray, hsv: np.ndarray,
 
         rings.append(RingInfo(
             color="black",
-            color_id=target_id,  # 1, 2, 3 for digit
+            color_id=target_id,  # 目标数字编号 1, 2, 3
             cx=cx,
             cy=cy,
             radius=r,

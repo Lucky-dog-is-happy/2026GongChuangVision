@@ -10,12 +10,15 @@ venv/
 env/
 .env
 
-# Large archives & PDFs
+# Large archives & PDFs (keep curated project guide PDF)
 *.zip
 *.7z
 *.tar.*
 *.pdf
 !docs/yolo_block_training_tutorial.pdf
+!docs/scripts_guide.pdf
+*.doc
+*.tft
 
 # YOLO training artifacts & dataset images/labels
 .venv-train/
@@ -49,3 +52,12 @@ Photo from*.jpeg
 blue_review_output/
 black_review_output/
 ring_review_output/
+topdown_review_output/
+obstacle_review_output/
+perspective_output/
+perspective_compare/
+ipm_bev_output/
+mask_output/
+agv_vision_pro/
+*.mp4
+.pytest_cache/

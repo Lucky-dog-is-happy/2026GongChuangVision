@@ -1,42 +1,61 @@
 #!/usr/bin/env python3
-"""One-shot entry point for the upper machine vision system.
+"""上位机视觉系统一站式启动入口脚本（run_upper.py）。
 
-Default configuration:
-  - QR camera:        0
-  - Block camera:     /dev/video20
-  - Serial port:      /dev/ttyUSB0 (115200)
-  - Ring detection:   Black ring only
-  - Status display:   Enabled by default (Fullscreen 12-digit 4-group & Gripper stats)
-  - QR send duration: 5.0 seconds after confirmed
+功能说明:
+    将项目根目录加入模块搜索路径后，调用 `upper_machine.main.main()` 启动主状态机。
+    主流程集成了：二维码任务码识别、色块/黑色圆环+数字(1/2/3)检测、黑色圆柱障碍物检测与
+    IPM 俯视区域判定、RDLC 串口双向通信、以及全屏任务码与夹爪计数状态监视窗口。
 
-Usage examples
-──────────────
-# 1. Default simplest start (QR cam0 + Block /dev/video20 + Serial /dev/ttyUSB0 + Fullscreen Display):
-python run_upper.py
+默认配置说明（可被 `config.yaml` 与命令行参数依次覆盖）:
+  - QR 摄像头:        4 (若 config.yaml 指定则以配置为准)
+  - 物料/圆环摄像头:  /dev/video0
+  - 通信串口设备:     /dev/ttyS1 (波特率 115200)
+  - 串口屏显示:       默认开启（淘晶驰 USART HMI，/dev/ttyS3 @ 115200）
+  - 摄像头预览窗:     默认开启（显示 QR/障碍物 与 物料/圆环 双摄像头画面）
+  - HDMI 状态 UI:     默认关闭（不弹出全屏任务码看板；传入 --hdmi 或 --display 可开启）
+  - 圆环检测类型:     仅检测黑色圆环并识别环内数字 1/2/3
+  - 任务码广播时长:   二维码确认后持续广播 5.0 秒（间隔 0.1 秒）
 
-# 2. Disable full-screen display (headless / performance mode):
-python run_upper.py --no-display
+使用示例 (CLI):
+  # 1. 最简默认启动（默认开启双摄像头画面 + 串口屏，关闭 HDMI 状态看板 UI）：
+  uv run python run_upper.py
 
-# 3. No QR mode (only block camera /dev/video20 + Serial /dev/ttyUSB0):
-python run_upper.py --no-qr
+  # 2. 开启 HDMI 全屏任务状态看板 UI（同时保留双摄像头预览窗口）：
+  uv run python run_upper.py --hdmi
 
-# 3. Custom cameras or ports:
-python run_upper.py --qr-camera 0 --block-camera /dev/video20 --serial-port /dev/ttyUSB0
+  # 3. 开启 HDMI 状态看板 UI，但改为 1280x720 窗口模式：
+  uv run python run_upper.py --hdmi --no-fullscreen
 
-# 4. List available serial ports:
-python run_upper.py --list-ports
+  # 4. 禁用串口屏（或指定串口屏设备与波特率）：
+  uv run python run_upper.py --no-screen
+  uv run python run_upper.py --screen-port /dev/ttyS3 --screen-baudrate 115200
 
-# 5. Disable serial (for local camera testing without hardware):
-python run_upper.py --no-serial
+  # 5. 禁用 QR 摄像头（单目模式：仅运行物料/圆环摄像头 + 串口通信）：
+  uv run python run_upper.py --no-qr
+
+  # 6. 自定义双摄像头设备与串口端口，并接入 IPM 标定与赛道分区：
+  uv run python run_upper.py --qr-camera 0 --block-camera /dev/video20 --serial-port /dev/ttyUSB0 --calib ipm_calibration.json --zones track_zones.yaml
+
+  # 7. 列出当前系统所有可用串口并退出：
+  uv run python run_upper.py --list-ports
+
+  # 8. 纯本地视觉联调（不打开通信串口，开启 HDMI 预览窗口）：
+  uv run python run_upper.py --no-serial --hdmi
 """
 
+# ── 标准库导入 ────────────────────────────────────────────────────────────────
 import os
 import sys
 
-# Ensure the project root is on sys.path so "upper_machine" package is importable
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# ── 模块搜索路径初始化 ────────────────────────────────────────────────────────
+# _PROJECT_ROOT: 当前脚本所在目录的绝对路径（即仓库根目录），
+# 插入 sys.path 首位以确保无论从哪个工作目录启动都能正确导入 upper_machine 包。
+_PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, _PROJECT_ROOT)
 
+# ── 导入并启动上位机主入口 ────────────────────────────────────────────────────
 from upper_machine.main import main
 
 if __name__ == "__main__":
+    # 直接调用主函数，内部会解析命令行参数与 config.yaml 并进入视觉主循环
     main()

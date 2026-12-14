@@ -75,8 +75,8 @@ class TestYoloBlockDetector(unittest.TestCase):
         sender = SerialSender(port="dummy", baudrate=115200)
         sender.link = MagicMock()
         blocks = [
-            BlockInfo(color="red", color_id=1, cx=120, cy=200, radius=28, conf=0.91, box=(92, 172, 148, 228)),
-            BlockInfo(color="blue", color_id=3, cx=310, cy=180, radius=30, conf=0.85, box=(280, 150, 340, 210)),
+            BlockInfo(color="red", color_id=1, cx=120, cy=200, radius=28, moved=True, conf=0.91, box=(92, 172, 148, 228)),
+            BlockInfo(color="blue", color_id=3, cx=310, cy=180, radius=30, moved=False, conf=0.85, box=(280, 150, 340, 210)),
         ]
         sender.send_blocks(blocks)
         sender.link.send.assert_called_once()
@@ -84,7 +84,12 @@ class TestYoloBlockDetector(unittest.TestCase):
         msg_id, count = struct.unpack("<BB", payload[:2])
         self.assertEqual(msg_id, MSG_VISION)
         self.assertEqual(count, 2)
-        self.assertEqual(len(payload), 2 + 2 * struct.calcsize("<Bfff"))
+        item_size = struct.calcsize("<BfffB")
+        self.assertEqual(len(payload), 2 + 2 * item_size)
+        c1, x1, y1, r1, m1 = struct.unpack("<BfffB", payload[2:2 + item_size])
+        c2, x2, y2, r2, m2 = struct.unpack("<BfffB", payload[2 + item_size:])
+        self.assertEqual((c1, m1), (1, 1))
+        self.assertEqual((c2, m2), (3, 0))
 
 
 if __name__ == "__main__":

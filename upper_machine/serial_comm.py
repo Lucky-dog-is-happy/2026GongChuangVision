@@ -1,13 +1,34 @@
-"""Serial communication via RDLC protocol."""
+"""基于 RDLC 协议的上位机应用层串口收发模块。
+
+功能说明:
+    定义上下位机应用层消息 ID（0x01 ~ 0x09）与指令常量，提供：
+    - `SerialRxEvents`: 单次非阻塞轮询到的下位机事件聚合容器；
+    - `TaskRxLimiter`: 对下位机上报任务码（0x07）进行“单次开机最多接收 5 次”的配额与锁状态控制；
+    - `SerialSender`: 负责打包发送物块、圆环、任务码、障碍物分区并解析下位机下行指令。
+
+使用示例:
+    >>> from upper_machine.serial_comm import SerialSender, TaskRxLimiter
+    >>> sender = SerialSender("/dev/ttyUSB0", baudrate=115200)
+    >>> # if sender.open():
+    >>> #     sender.send_obstacle_zone(4)
+    >>> #     events = sender.poll_events()
+    >>> #     sender.close()
+    >>> limiter = TaskRxLimiter(max_accepts=5)
+    >>> ok, tc, reason = limiter.try_accept("156+123+516+231")
+    >>> ok, reason, limiter.remaining
+    (True, 'accepted', 4)
+"""
 
 import os
 import struct
 import sys
 from queue import Empty
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from .config import BlockInfo, RingInfo, TaskCode
+from .qr_code import parse_task_code
 
+# ── 导入底层 RDLC 链路（不可用时安全降级为无串口模式） ────────────────────────
 try:
     from .comm import SerialConfig, RdlcSerialLink
     HAS_SERIAL = True
@@ -16,46 +37,136 @@ except ImportError as exc:
     print(f"Warning: Serial communication module unavailable: {exc}", file=sys.stderr)
 
 
-# ── Protocol constants ───────────────────────────────────────────────────────
+# ── 应用层串口通信协议常量定义 ────────────────────────────────────────────────
 
-MSG_VISION = 0x01         # 物块检测结果（批量，上位机->下位机）
-MSG_RING = 0x02           # 色环检测结果（批量，上位机->下位机）
-MSG_TASK_CODE = 0x03      # 任务码（上位机->下位机）
-MSG_MODE_CMD = 0x04       # 检测模式指令（下位机->上位机）
-MSG_GRIPPER_COUNT = 0x05  # 抓取与放置统计指令（下位机->上位机）
-MSG_QR_RESET = 0x06       # 刷新/重新识别二维码指令（下位机->上位机）
+MSG_VISION = 0x01           # 物块检测结果（批量，上位机 -> 下位机）
+MSG_RING = 0x02             # 色环检测结果（批量，上位机 -> 下位机）
+MSG_TASK_CODE = 0x03        # 任务码（上位机 -> 下位机）
+MSG_MODE_CMD = 0x04         # 检测模式指令（下位机 -> 上位机: 0=物块, 1=圆环）
+MSG_GRIPPER_COUNT = 0x05    # 抓取与放置统计指令（下位机 -> 上位机）
+MSG_QR_RESET = 0x06         # 刷新/重新识别二维码指令（下位机 -> 上位机）
+MSG_TASK_RX = 0x07          # 下位机上报二维码识别信息（下位机 -> 上位机）
+MSG_QR_CAM_MODE_CMD = 0x08  # QR 摄像头工作模式指令（下位机 -> 上位机: 0=QR识别, 1=黑色障碍物识别）
+MSG_OBSTACLE_ZONE = 0x09    # 黑色障碍物地图分区上报（上位机 -> 下位机: 0~15）
 
-MODE_BLOCK = 0            # 识别物料
-MODE_RING = 1             # 识别色环
+MAX_TASK_RX_PER_BOOT = 5    # 单次重启最多接受下位机 0x07 任务码次数
 
-# MSG_GRIPPER_COUNT action codes
-GRIPPER_PICK_INC = 0x01   # 抓取成功 +1
-GRIPPER_PICK_DEC = 0x02   # 抓取成功 -1
-GRIPPER_PLACE_INC = 0x03  # 放置成功 +1
-GRIPPER_PLACE_DEC = 0x04  # 放置成功 -1
-GRIPPER_RESET = 0x05      # 计数值清零
-GRIPPER_SET = 0x10        # 直接同步计数 [0x05, 0x10, pick, place]
+MODE_BLOCK = 0              # 块摄像头工作模式：识别彩色物块
+MODE_RING = 1               # 块摄像头工作模式：识别黑色圆环与数字
+
+QR_CAM_MODE_QR = 0          # QR 摄像头工作模式：二维码任务码识别
+QR_CAM_MODE_OBSTACLE = 1    # QR 摄像头工作模式：黑色圆柱障碍物识别
+
+OBSTACLE_ZONE_MIN = 0       # 障碍物合法分区编号下限（0=未命中/保留，1~15=有效分区）
+OBSTACLE_ZONE_MAX = 15      # 障碍物合法分区编号上限
+
+# MSG_GRIPPER_COUNT 子动作码（payload[1]）
+GRIPPER_PICK_INC = 0x01     # 抓取成功计数 +1
+GRIPPER_PICK_DEC = 0x02     # 抓取成功计数 -1
+GRIPPER_PLACE_INC = 0x03    # 放置成功计数 +1
+GRIPPER_PLACE_DEC = 0x04    # 放置成功计数 -1
+GRIPPER_RESET = 0x05        # 抓取与放置计数全部清零
+GRIPPER_SET = 0x10          # 直接绝对值同步计数 [0x05, 0x10, pick, place]
 
 
 @dataclass
 class SerialRxEvents:
+    """一次 `poll_events()` 从接收队列排空并聚合得到的下位机事件集合。
+
+    属性说明:
+        new_mode (int | None): 块摄像头目标模式（0=物块, 1=圆环），未收到为 None。
+        new_qr_cam_mode (int | None): QR 摄像头目标模式（0=QR, 1=障碍物），未收到为 None。
+        pick_delta (int): 累计的抓取计数相对增量（+1/-1 叠加）。
+        place_delta (int): 累计的放置计数相对增量（+1/-1 叠加）。
+        set_pick (int | None): 绝对同步设置的抓取计数值（优先于 delta）。
+        set_place (int | None): 绝对同步设置的放置计数值（优先于 delta）。
+        qr_reset (bool): 是否收到 `MSG_QR_RESET (0x06)` 二维码复位指令。
+        task_codes (list[str]): 本轮收到的 `MSG_TASK_RX (0x07)` 原始任务码文本列表。
+    """
     new_mode: int | None = None
+    new_qr_cam_mode: int | None = None
     pick_delta: int = 0
     place_delta: int = 0
     set_pick: int | None = None
     set_place: int | None = None
     qr_reset: bool = False
+    task_codes: list[str] = field(default_factory=list)
+
+
+class TaskRxLimiter:
+    """下位机任务码（0x07）接收配额与优先级锁控制器（每进程最多接受 `max_accepts` 次有效任务码）。"""
+
+    def __init__(self, max_accepts: int = MAX_TASK_RX_PER_BOOT):
+        """初始化任务码限流器。
+
+        参数:
+            max_accepts (int): 单次启动允许接受的合法下位机任务码上限，默认 5。
+        """
+        # max_accepts: 单次启动最大允许接收次数
+        self.max_accepts = max_accepts
+        # accepted_count: 当前已经接收并消费配额的合法任务码次数
+        self.accepted_count = 0
+        # active: 当前是否处于“下位机任务码锁定优先”状态（收到 0x06 复位可解锁但配额不恢复）
+        self.active = False
+
+    @property
+    def remaining(self) -> int:
+        """返回本次启动剩余可用的下位机任务码接收配额次数。"""
+        return max(0, self.max_accepts - self.accepted_count)
+
+    @property
+    def has_accepted(self) -> bool:
+        """若本进程启动以来至少接受过 1 次有效下位机任务码则返回 True。"""
+        return self.accepted_count > 0
+
+    def reset_active(self) -> None:
+        """清除下位机任务码活跃锁定标志（例如收到 MSG_QR_RESET 时调用），同时保留已消耗的配额计数。"""
+        self.active = False
+
+    def try_accept(self, raw_text: str) -> tuple[bool, TaskCode | None, str]:
+        """校验并尝试接收一条下位机上报的原始任务码文本。
+
+        参数:
+            raw_text (str): 串口 0x07 帧解码出的任务码字符串。
+
+        返回值:
+            tuple[bool, TaskCode | None, str]:
+                `(是否接受, TaskCode 对象或 None, 状态原因 'accepted'|'invalid'|'limit_reached')`。
+                注意：格式非法的任务码不会消耗配额。
+        """
+        if self.accepted_count >= self.max_accepts:
+            return False, None, "limit_reached"
+        tc = parse_task_code(raw_text)
+        if not tc.valid:
+            return False, tc, "invalid"
+        self.accepted_count += 1
+        self.active = True
+        return True, tc, "accepted"
 
 
 class SerialSender:
-    """RDLC-based serial sender for vision data."""
+    """基于 RDLC 链路的上位机串口发送与指令接收客户端。"""
 
     def __init__(self, port: str, baudrate: int = 115200):
+        """构造串口发送器实例（需调用 `open()` 后才实际打开硬件串口）。
+
+        参数:
+            port (str): 串口设备路径（如 '/dev/ttyUSB0'、'/dev/ttyS1'）。
+            baudrate (int): 波特率，默认 115200。
+        """
+        # port: 串口设备路径
         self.port = port
+        # baudrate: 串口波特率
         self.baudrate = baudrate
+        # link: 底层 RdlcSerialLink 实例（未打开时为 None）
         self.link = None
 
     def open(self) -> bool:
+        """配置并打开 RDLC 串口链路（本机地址 0x01，下位机地址 0x02）。
+
+        返回值:
+            bool: 打开成功返回 True，失败或缺少驱动返回 False。
+        """
         if not HAS_SERIAL:
             return False
         try:
@@ -74,10 +185,18 @@ class SerialSender:
             return False
 
     def close(self):
+        """安全关闭 RDLC 串口链路并释放硬件资源。"""
         if self.link:
             self.link.close()
 
     def send_task_code(self, tc: TaskCode):
+        """发送二维码任务码帧 `MSG_TASK_CODE (0x03)` 到下位机。
+
+        载荷格式: `[0x03] + UTF-8 任务码字符串`（如 `b"\\x03156+123+516+231"`）。
+
+        参数:
+            tc (TaskCode): 合法的 `TaskCode` 对象。
+        """
         if not self.link:
             return
         raw_bytes = tc.raw.encode("utf-8")
@@ -89,17 +208,34 @@ class SerialSender:
             print(f"Send task_code error: {e}", file=sys.stderr)
 
     def send_blocks(self, blocks: list[BlockInfo]):
+        """批量发送物块检测结果帧 `MSG_VISION (0x01)`（最多 3 个物块，无目标时发 count=0 作心跳）。
+
+        载荷格式: `[0x01, count] + count * <BfffB(color_id, cx, cy, radius, moved)>`。
+
+        参数:
+            blocks (list[BlockInfo]): 当前帧检测到的物块列表。
+        """
         if not self.link:
             return
         count = min(len(blocks), 3)
         block_data = b""
         for b in blocks[:count]:
-            block_data += struct.pack("<Bfff", b.color_id,
-                                      float(b.cx), float(b.cy), float(b.radius))
+            moved_flag = 1 if getattr(b, "moved", False) else 0
+            block_data += struct.pack(
+                "<BfffB",
+                b.color_id,
+                float(b.cx),
+                float(b.cy),
+                float(b.radius),
+                moved_flag,
+            )
         payload = struct.pack("<BB", MSG_VISION, count) + block_data
         try:
             self.link.send(payload, dst=0x02, src=0x01)
-            desc = [f"#{b.color_id}@({b.cx},{b.cy})" for b in blocks[:count]]
+            desc = [
+                f"#{b.color_id}@({b.cx},{b.cy})[{'M' if getattr(b, 'moved', False) else 'S'}]"
+                for b in blocks[:count]
+            ]
             if desc:
                 print(f"[TX] Blocks ({count}): {', '.join(desc)}")
             else:
@@ -108,6 +244,13 @@ class SerialSender:
             print(f"Send vision error: {e}", file=sys.stderr)
 
     def send_rings(self, rings: list[RingInfo]):
+        """批量发送黑色圆环与数字识别结果帧 `MSG_RING (0x02)`（仅上传数字 1/2/3 的有效圆环，最多 3 个）。
+
+        载荷格式: `[0x02, count] + count * <Bfff(digit_id, cx, cy, radius)>`。
+
+        参数:
+            rings (list[RingInfo]): 当前帧检测到的圆环列表。
+        """
         if not self.link:
             return
         # 取消 ID 5: 仅发送具有有效数字 1, 2, 3 的圆环；无有效数字环时发送 0 个目标以保持心跳
@@ -130,10 +273,43 @@ class SerialSender:
         except Exception as e:
             print(f"Send ring error: {e}", file=sys.stderr)
 
-    def poll_events(self) -> SerialRxEvents:
-        """Non-blocking read of all incoming lower-board commands (mode switch and gripper stats).
+    def send_obstacle_zone(self, zone_id: int) -> None:
+        """发送黑色圆柱障碍物所在赛道分区编号 `MSG_OBSTACLE_ZONE (0x09)` 到下位机。
 
-        Drains the receive queue and accumulates all events.
+        载荷格式: `[0x09, zone_id]`（2 字节）。
+
+        参数:
+            zone_id (int): 分区编号，必须在 `[0, 15]` 闭区间内。
+
+        异常:
+            ValueError: `zone_id` 超出 `[0, 15]` 范围时抛出。
+        """
+        zone = int(zone_id)
+        if not (OBSTACLE_ZONE_MIN <= zone <= OBSTACLE_ZONE_MAX):
+            raise ValueError(
+                f"Obstacle zone_id must be in [{OBSTACLE_ZONE_MIN}, {OBSTACLE_ZONE_MAX}], got {zone_id}"
+            )
+        if not self.link:
+            return
+        payload = struct.pack("<BB", MSG_OBSTACLE_ZONE, zone)
+        try:
+            self.link.send(payload, dst=0x02, src=0x01)
+            print(f"[TX] ObstacleZone: {zone}")
+        except Exception as e:
+            print(f"Send obstacle zone error: {e}", file=sys.stderr)
+
+    def poll_events(self) -> SerialRxEvents:
+        """非阻塞排空当前串口接收队列并解析所有下位机下行指令。
+
+        支持解析消息 ID:
+            - 0x04 (`MSG_MODE_CMD`): 切换块摄像头检测模式（物块/圆环）
+            - 0x05 (`MSG_GRIPPER_COUNT`): 更新或重置夹爪抓取/放置统计计数
+            - 0x06 (`MSG_QR_RESET`): 触发二维码状态复位并重新扫描
+            - 0x07 (`MSG_TASK_RX`): 接收下位机上报的任务码字符串
+            - 0x08 (`MSG_QR_CAM_MODE_CMD`): 切换 QR 摄像头模式（二维码/障碍物）
+
+        返回值:
+            SerialRxEvents: 聚合后的本周期接收事件对象。
         """
         events = SerialRxEvents()
         if not self.link:
@@ -147,11 +323,13 @@ class SerialSender:
                     continue
 
                 msg_id = payload[0]
+                # ── 0x04: 切换物块 / 圆环检测模式 ──
                 if msg_id == MSG_MODE_CMD and len(payload) >= 2:
                     mode = payload[1]
                     if mode in (MODE_BLOCK, MODE_RING):
                         events.new_mode = mode
 
+                # ── 0x05: 夹爪抓取/放置统计控制 ──
                 elif msg_id == MSG_GRIPPER_COUNT and len(payload) >= 2:
                     action = payload[1]
                     if action == GRIPPER_PICK_INC:
@@ -169,10 +347,24 @@ class SerialSender:
                         events.set_pick = int(payload[2])
                         events.set_place = int(payload[3])
 
+                # ── 0x06: 二维码复位指令 ──
                 elif msg_id == MSG_QR_RESET:
                     events.qr_reset = True
 
+                # ── 0x07: 下位机上报任务码（支持 C 风格 \\x00 结尾） ──
+                elif msg_id == MSG_TASK_RX and len(payload) > 1:
+                    raw_text = payload[1:].split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+                    if raw_text:
+                        events.task_codes.append(raw_text)
+
+                # ── 0x08: 切换 QR 摄像头功能（二维码 / 黑色障碍物） ──
+                elif msg_id == MSG_QR_CAM_MODE_CMD and len(payload) >= 2:
+                    qr_mode = payload[1]
+                    if qr_mode in (QR_CAM_MODE_QR, QR_CAM_MODE_OBSTACLE):
+                        events.new_qr_cam_mode = qr_mode
+
             except Empty:
+                # 队列已空，结束本轮非阻塞轮询
                 break
             except Exception as e:
                 print(f"[RX Error] Frame decode error: {e}", file=sys.stderr)
@@ -181,6 +373,6 @@ class SerialSender:
         return events
 
     def poll_command(self) -> int | None:
-        """Backward compatibility wrapper: returns latest mode command if any."""
+        """向后兼容的旧版接口：轮询事件并仅返回最新模式切换指令（0 或 1）。"""
         events = self.poll_events()
         return events.new_mode
