@@ -1,13 +1,12 @@
 [project]
 name = "gongchuang"
 version = "0.1.0"
-description = "WeChat QR Code detection and decoding system"
+description = "GongChuang upper machine with OpenCV 5.0 YOLO ONNX block detection, ring/digit, QR, obstacle, and RDLC serial"
 requires-python = ">=3.10"
 dependencies = [
-    "opencv-contrib-python>=4.5.3",
+    "opencv-contrib-python>=5.0.0",
     "numpy>=1.24.0",
     "Pillow>=10.0.0",
     "requests>=2.28.0",
     "pyserial>=3.5",
-    "numpy",
 ]

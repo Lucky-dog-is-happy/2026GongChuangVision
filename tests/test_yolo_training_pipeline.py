@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT_DIR))
 
 from upper_machine.config import YOLO_MODEL_PATH
 from yolo_training.split_dataset import split_dataset, validate_label_file
-from yolo_training.train_and_export import verify_onnx_opencv
+from yolo_training.train_and_export import resolve_dataset_yaml, verify_onnx_opencv
 
 
 class TestYoloTrainingPipeline(unittest.TestCase):
@@ -83,6 +83,20 @@ class TestYoloTrainingPipeline(unittest.TestCase):
         shape, latency_ms = verify_onnx_opencv(YOLO_MODEL_PATH, imgsz=320)
         self.assertEqual(shape, (1, 10, 2100))
         self.assertGreater(latency_ms, 0.0)
+
+    def test_resolve_dataset_yaml_turns_relative_path_absolute(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds = root / "dataset"
+            ds.mkdir()
+            yaml_file = root / "dataset.yaml"
+            yaml_file.write_text("path: ./dataset\ntrain: images/train\nval: images/val\n", encoding="utf-8")
+            runs_dir = root / "runs"
+
+            resolved = resolve_dataset_yaml(yaml_file, runs_dir)
+            self.assertEqual(resolved, runs_dir / "_resolved_dataset.yaml")
+            content = resolved.read_text(encoding="utf-8")
+            self.assertIn(f'path: "{ds.resolve()}"', content)
 
 
 if __name__ == "__main__":

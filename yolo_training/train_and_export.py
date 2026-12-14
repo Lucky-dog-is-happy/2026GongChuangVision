@@ -62,6 +62,39 @@ def verify_onnx_opencv(onnx_path: Path, imgsz: int) -> tuple[tuple[int, ...], fl
     return tuple(out.shape), latency_ms
 
 
+def resolve_dataset_yaml(data_yaml: Path, runs_dir: Path) -> Path:
+    """Resolve relative `path:` entries in dataset.yaml against data_yaml.parent.
+
+    Ultralytics resolves relative `path:` values against its global `datasets_dir`
+    setting (e.g. ~/Projects/datasets) rather than the YAML file's directory.
+    """
+    text = data_yaml.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    changed = False
+    new_lines: list[str] = []
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("path:") and not stripped.startswith("#"):
+            raw_val = stripped.split(":", 1)[1].split("#", 1)[0].strip().strip("\"'")
+            p = Path(raw_val)
+            if not p.is_absolute():
+                candidate = (data_yaml.parent / p).resolve()
+                if candidate.exists():
+                    new_lines.append(f'path: "{candidate}"')
+                    changed = True
+                    continue
+        new_lines.append(line)
+
+    if not changed:
+        return data_yaml
+
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    resolved_path = runs_dir / "_resolved_dataset.yaml"
+    resolved_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    return resolved_path
+
+
 def deploy_onnx(onnx_path: Path, target_path: Path = DEPLOY_MODEL_PATH) -> Path | None:
     """Back up existing model (to .bak) and copy newly exported ONNX into upper_machine/models/."""
     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,8 +177,9 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[ERROR] dataset.yaml not found: {args.data}", file=sys.stderr)
             return 1
 
+        resolved_data = resolve_dataset_yaml(args.data.resolve(), args.project)
         train_kwargs = dict(
-            data=str(args.data),
+            data=str(resolved_data),
             imgsz=args.imgsz,
             epochs=args.epochs,
             batch=args.batch,
