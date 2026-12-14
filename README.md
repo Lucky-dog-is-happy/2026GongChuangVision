@@ -178,6 +178,8 @@ uv run python run_upper.py --list-ports
 | `--mode` | `block` | choice | 初始识别模式：`block`（物料色块）/ `ring`（黑环与数字） |
 | `--block-min-radius` | `20` | int | 物料色块最小半径（px） |
 | `--block-max-radius` | `150` | int | 物料色块最大半径（px） |
+| `--block-move-threshold` | `6.0` | float | 固定时间窗内判定物块位置变化的像素位移阈值（px） |
+| `--block-move-window` | `0.5` | float | 物块位置变化判定的固定时间窗长度（秒） |
 | `--ring-min-radius` | `25` | int | 黑色圆环最小检测半径（px，支持高位远距圆环） |
 | `--ring-max-radius` | `220` | int | 黑色圆环最大检测半径（px） |
 | `--ring-min-area` | `40` | int | 环带内有效黑像素基准阈值（代码内自动支持周长自适应） |
@@ -212,7 +214,7 @@ HEAD(0xC0) | SRC(1B) | DST(1B) | LEN_LO(1B) | LEN_HI(1B) | PAYLOAD(0~128B) | CRC
 
 | 消息 ID | 标识符 | 方向 | 功能载荷格式 |
 |:---:|:---|:---:|:---|
-| `0x01` | **MSG_VISION** | 上位机 $\to$ 下位机 | **物料色块批量上报**（0 ~ 3 目标）：<br>`[0x01] [count(1B)] + [color_id(1B) cx(4B) cy(4B) radius(4B)] * count`<br>• count=0 表示当前无物料（载荷 `0x01 0x00`，兼通信心跳与坐标清零）<br>• color_id: 1=红, 2=黄, 3=蓝, 4=绿, 5=黑, 6=浅蓝；坐标与半径为小端浮点数 |
+| `0x01` | **MSG_VISION** | 上位机 $\to$ 下位机 | **物料色块批量上报**（0 ~ 3 目标）：<br>`[0x01] [count(1B)] + [color_id(1B) cx(4B) cy(4B) radius(4B) moved(1B)] * count`<br>• count=0 表示当前无物料（载荷 `0x01 0x00`，兼通信心跳与坐标清零）<br>• color_id: 1=红, 2=黄, 3=蓝, 4=绿, 5=黑, 6=浅蓝；坐标与半径为小端浮点数<br>• `moved`: 1B 布尔标志（`0`=未移动/首次出现，`1`=固定时间窗内位置发生变化） |
 | `0x02` | **MSG_RING** | 上位机 $\to$ 下位机 | **黑色圆环与数字批量上报**（0 ~ 3 目标）：<br>`[0x02] [count(1B)] + [target_id(1B) cx(4B) cy(4B) radius(4B)] * count`<br>• count=0 表示当前视野无有效数字圆环（载荷 `0x02 0x00`，兼通信心跳与坐标清零）<br>• **target_id**: 仅上报环内识别出有效数字的 `1`、`2`、`3`（已取消 ID `5`） |
 | `0x03` | **MSG_TASK** | 上位机 $\to$ 下位机 | **二维码任务码字符串**：<br>`[0x03] [UTF-8 string bytes...]`（如 `156+123+516+231`） |
 | `0x04` | **MSG_MODE_CMD** | 下位机 $\to$ 上位机 | **下位机控制模式切换**：<br>`[0x04] [mode(1B)]`（`0x00`=识别物料，`0x01`=识别圆环） |

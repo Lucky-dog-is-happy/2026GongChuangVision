@@ -27,11 +27,14 @@ def draw_blocks(display: np.ndarray, blocks: list[BlockInfo]) -> None:
         # cfg: 从颜色字典获取该物块对应的绘制 BGR 颜色，缺省回退为红色
         cfg = COLOR_HSV.get(b.color, COLOR_HSV["red"])
         bgr = cfg["bgr"]
-        # 绘制外接圆轮廓与圆心实心点
+        moved = bool(getattr(b, "moved", False))
+        # 绘制外接圆轮廓与圆心实心点（移动目标额外叠加橙色外环提示）
         cv2.circle(display, (b.cx, b.cy), b.radius, bgr, 2)
+        if moved:
+            cv2.circle(display, (b.cx, b.cy), b.radius + 4, (0, 165, 255), 2)
         cv2.circle(display, (b.cx, b.cy), 3, bgr, -1)
-        # label: 在物块圆上方显示颜色名、圆心坐标和半径
-        label = f"{b.color} ({b.cx},{b.cy}) r={b.radius}"
+        # label: 在物块圆上方显示颜色名、圆心坐标、半径及移动标记
+        label = f"{b.color} ({b.cx},{b.cy}) r={b.radius}" + (" [MOVED]" if moved else "")
         cv2.putText(display, label, (b.cx - b.radius, b.cy - b.radius - 5),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, bgr, 1)
 

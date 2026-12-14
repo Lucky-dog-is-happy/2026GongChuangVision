@@ -47,6 +47,8 @@ block:
   min_circularity: 0.55
   min_fill: 0.54
   min_aspect: 0.60
+  move_threshold_px: 6.0  # 固定时间窗内判定位置变化的位移阈值（像素）
+  move_window_sec: 0.5    # 固定时间窗长度（秒）
 
 ring:
   min_radius: 25

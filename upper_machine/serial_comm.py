@@ -210,7 +210,7 @@ class SerialSender:
     def send_blocks(self, blocks: list[BlockInfo]):
         """批量发送物块检测结果帧 `MSG_VISION (0x01)`（最多 3 个物块，无目标时发 count=0 作心跳）。
 
-        载荷格式: `[0x01, count] + count * <Bfff(color_id, cx, cy, radius)>`。
+        载荷格式: `[0x01, count] + count * <BfffB(color_id, cx, cy, radius, moved)>`。
 
         参数:
             blocks (list[BlockInfo]): 当前帧检测到的物块列表。
@@ -220,12 +220,22 @@ class SerialSender:
         count = min(len(blocks), 3)
         block_data = b""
         for b in blocks[:count]:
-            block_data += struct.pack("<Bfff", b.color_id,
-                                      float(b.cx), float(b.cy), float(b.radius))
+            moved_flag = 1 if getattr(b, "moved", False) else 0
+            block_data += struct.pack(
+                "<BfffB",
+                b.color_id,
+                float(b.cx),
+                float(b.cy),
+                float(b.radius),
+                moved_flag,
+            )
         payload = struct.pack("<BB", MSG_VISION, count) + block_data
         try:
             self.link.send(payload, dst=0x02, src=0x01)
-            desc = [f"#{b.color_id}@({b.cx},{b.cy})" for b in blocks[:count]]
+            desc = [
+                f"#{b.color_id}@({b.cx},{b.cy})[{'M' if getattr(b, 'moved', False) else 'S'}]"
+                for b in blocks[:count]
+            ]
             if desc:
                 print(f"[TX] Blocks ({count}): {', '.join(desc)}")
             else:

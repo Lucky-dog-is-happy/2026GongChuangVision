@@ -50,6 +50,7 @@ os.environ["QT_LOGGING_RULES"] = "qt.qpa.fonts.warning=false"
 import cv2
 
 # ── 包内功能模块导入 ──────────────────────────────────────────────────────────
+from .block_tracker import BlockMotionTracker
 from .camera import ThreadedCamera
 from .config import TaskCode
 from .detection import detect_blocks, detect_rings
@@ -150,6 +151,8 @@ def _yaml_defaults(cfg: dict) -> dict:
         "block_min_circularity": blk.get("min_circularity"),
         "block_min_fill": blk.get("min_fill"),
         "block_min_aspect": blk.get("min_aspect"),
+        "block_move_threshold": blk.get("move_threshold_px"),
+        "block_move_window": blk.get("move_window_sec"),
         "ring_min_radius": ring.get("min_radius"),
         "ring_max_radius": ring.get("max_radius"),
         "ring_min_area": ring.get("min_area"),
@@ -218,6 +221,10 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
     parser.add_argument("--block-min-circularity", type=float, default=0.55)
     parser.add_argument("--block-min-fill", type=float, default=0.54)
     parser.add_argument("--block-min-aspect", type=float, default=0.60)
+    parser.add_argument("--block-move-threshold", type=float, default=6.0,
+                        help="Displacement threshold (px) within time window to flag block as moved (default 6.0)")
+    parser.add_argument("--block-move-window", type=float, default=0.5,
+                        help="Fixed time window (seconds) for block motion detection (default 0.5)")
 
     # ── 黑色圆环与数字检测参数 ──
     parser.add_argument("--ring-min-radius", type=int, default=25,
@@ -349,8 +356,12 @@ def main(argv: list[str] | None = None):
     else:
         print("Serial disabled.")
 
-    # ── 6. 初始化数字分类器、障碍物检测配置、IPM 俯视矩阵与赛道多边形分区 ──────
+    # ── 6. 初始化数字分类器、物块运动跟踪器、障碍物检测配置、IPM 俯视矩阵与赛道多边形分区 ──
     digit_classifier = DigitClassifier()
+    block_tracker = BlockMotionTracker(
+        move_threshold_px=args.block_move_threshold,
+        window_sec=args.block_move_window,
+    )
     obs_cfg = ObstacleDetectorConfig.from_dict(yaml_cfg)
     root_dir = Path(__file__).resolve().parent.parent
     calib_file = Path(args.calib) if args.calib else None
@@ -484,6 +495,8 @@ def main(argv: list[str] | None = None):
                 events = sender.poll_events()
                 if events.new_mode is not None and events.new_mode != mode:
                     mode = events.new_mode
+                    if mode != MODE_BLOCK:
+                        block_tracker.reset()
                     print(f"[RX] Mode -> {'RING' if mode == MODE_RING else 'BLOCK'}")
 
                 if events.new_qr_cam_mode is not None and events.new_qr_cam_mode != qr_cam_mode:
@@ -627,6 +640,7 @@ def main(argv: list[str] | None = None):
             rings = []
 
             if mode == MODE_RING:
+                block_tracker.reset()
                 # 圆环检测 + 中心数字 1/2/3 分类
                 rings = detect_rings(
                     frame_block, hsv,
@@ -658,6 +672,7 @@ def main(argv: list[str] | None = None):
                     min_circularity=args.block_min_circularity,
                     min_aspect_ratio=args.block_min_aspect,
                 )
+                block_tracker.update(blocks, now=now)
                 draw_blocks(display_block, blocks)
                 status = f"Mode: BLOCK | Blocks: {len(blocks)}"
 
@@ -716,7 +731,11 @@ def main(argv: list[str] | None = None):
                             print("[Vision RING] 0 ring(s): none")
                     else:
                         if blocks:
-                            desc_list = [f"{b.color}@({b.cx},{b.cy},r={b.radius})" for b in blocks]
+                            desc_list = [
+                                f"{b.color}@({b.cx},{b.cy},r={b.radius})"
+                                f"[{'MOVED' if b.moved else 'STATIC'}]"
+                                for b in blocks
+                            ]
                             print(f"[Vision BLOCK] {len(blocks)} block(s): {', '.join(desc_list)}")
                         else:
                             print("[Vision BLOCK] 0 block(s): none")
@@ -744,6 +763,8 @@ def main(argv: list[str] | None = None):
                 break
             elif key == ord("m"):  # 手动切换物块 / 圆环检测模式
                 mode = MODE_BLOCK if mode == MODE_RING else MODE_RING
+                if mode != MODE_BLOCK:
+                    block_tracker.reset()
                 print(f"[key] Mode -> {'RING' if mode == MODE_RING else 'BLOCK'}")
             elif key == ord("o"):  # 手动切换 QR 摄像头模式（QR / 障碍物）
                 qr_cam_mode = (
@@ -770,7 +791,8 @@ def main(argv: list[str] | None = None):
                     if blocks:
                         print(f"[Current Detections: {len(blocks)} Block(s)]")
                         for b in blocks:
-                            print(f"  block [{b.color:9s}] center=({b.cx:4d},{b.cy:4d}) r={b.radius:3d}")
+                            state = "MOVED" if b.moved else "STATIC"
+                            print(f"  block [{b.color:9s}] {state:6s} center=({b.cx:4d},{b.cy:4d}) r={b.radius:3d}")
                     else:
                         print("  [Vision BLOCK] No blocks detected in current frame.")
                 if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:

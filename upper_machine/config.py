@@ -133,12 +133,14 @@ class BlockInfo:
         cx (int): 物块在图像中的圆心 X 坐标（像素）。
         cy (int): 物块在图像中的圆心 Y 坐标（像素）。
         radius (int): 物块最小外接圆半径（像素）。
+        moved (bool): 固定时间窗内物块位置是否发生变化（默认 False）。
     """
     color: str
     color_id: int
     cx: int
     cy: int
     radius: int
+    moved: bool = False
 
 
 @dataclass

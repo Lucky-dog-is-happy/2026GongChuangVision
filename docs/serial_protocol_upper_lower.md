@@ -83,19 +83,20 @@ PAYLOAD 的首字节为 **消息类型 ID**：
 
 ### 1. MSG_VISION (0x01) — 物料色块检测
 
-用于批量上报视野内的圆形色块像素坐标。
+用于批量上报视野内的圆形色块像素坐标及固定时间窗内的位置变化标志。
 
 ```text
-[msg_id(1B)] [count(1B)] + [color_id(1B) cx(4B) cy(4B) radius(4B)] * count
+[msg_id(1B)] [count(1B)] + [color_id(1B) cx(4B) cy(4B) radius(4B) moved(1B)] * count
 ```
 
 - `msg_id`: 固定 `0x01`
-- `count`: 有效色块数量（`0 ~ 3`，无物料时发送 `count = 0` 作为心跳与清零帧）
-- 单个物料信息（固定 13 字节）：
+- `count`: 有效色块数量（`0 ~ 3`，无物料时发送 `count = 0` 作为心跳与清零帧；3 个物块时载荷总长为 `2 + 3 * 14 = 44` 字节）
+- 单个物料信息（固定 14 字节）：
   - `color_id` (uint8): 颜色编号（1=红, 2=黄, 3=蓝, 4=绿, 5=黑, 6=浅蓝）
   - `cx` (float32): 质心 X 坐标（小端序浮点数）
   - `cy` (float32): 质心 Y 坐标（小端序浮点数）
   - `radius` (float32): 外接圆半径（小端序浮点数）
+  - `moved` (uint8 / bool): 固定时间窗内中心位置是否发生变化（`0` = 未变化/首次出现，`1` = 位置发生变化）
 
 ---
 
@@ -241,8 +242,27 @@ void parse_payload(uint8_t* payload, uint16_t len) {
     uint8_t msg_id = payload[0];
 
     switch (msg_id) {
-        case 0x01:   // MSG_VISION (物料)
-        case 0x02: { // MSG_RING (圆环/数字)
+        case 0x01: { // MSG_VISION (物料，每目标 14 字节)
+            if (len < 2) return;
+            uint8_t count = payload[1];
+            if (count > 3) count = 3;
+
+            for (uint8_t i = 0; i < count; i++) {
+                uint16_t offset = 2 + i * 14;
+                if (offset + 14 > len) break;
+
+                uint8_t id = payload[offset];
+                float cx = *(float*)&payload[offset + 1];
+                float cy = *(float*)&payload[offset + 5];
+                float r  = *(float*)&payload[offset + 9];
+                uint8_t moved = payload[offset + 13];
+
+                process_material_block(id, cx, cy, r, moved);
+            }
+            break;
+        }
+
+        case 0x02: { // MSG_RING (圆环/数字，每目标 13 字节)
             if (len < 2) return;
             uint8_t count = payload[1];
             if (count > 3) count = 3;
@@ -256,11 +276,7 @@ void parse_payload(uint8_t* payload, uint16_t len) {
                 float cy = *(float*)&payload[offset + 5];
                 float r  = *(float*)&payload[offset + 9];
 
-                if (msg_id == 0x01) {
-                    process_material_block(id, cx, cy, r);
-                } else {
-                    process_ring_target(id, cx, cy, r);
-                }
+                process_ring_target(id, cx, cy, r);
             }
             break;
         }
