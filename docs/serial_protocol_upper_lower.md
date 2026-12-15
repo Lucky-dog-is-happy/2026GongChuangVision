@@ -23,25 +23,34 @@
 | `--qr-send-interval` | `0.1` | float | 二维码广播期间发送时间间隔（秒，默认 0.1s 发送一次） |
 | `--send-interval` | `0.5` | float | 物料与圆环视觉坐标上报时间间隔（秒，默认 0.5s） |
 | `--mode` | `block` | choice | 初始检测模式（`block` 物料 / `ring` 圆环） |
+| `--qr-cam-mode` | `qr` | choice | QR 摄像头初始模式（`qr`=0, `obstacle`/`obstacle1`=1 启动区1, `obstacle2`=2 启动区2） |
+| `--calib` / `--zones` | `ipm_calibration1.json` / `track_zones1.yaml` | str | 启动区 1 对应的 IPM 标定与多边形分区文件（`0x08=1`） |
+| `--calib-2` / `--zones-2` | `ipm_calibration2.json` / `track_zones2.yaml` | str | 启动区 2 对应的 IPM 标定与多边形分区文件（`0x08=2`） |
+| `--show-cameras` / `--no-show-cameras` | `True` | bool | 开启或关闭双摄像头 OpenCV 预览窗口（无显示屏部署传 `--no-show-cameras`） |
+| `--hdmi` / `--no-display` | `False` | bool | 开启或关闭 HDMI 全屏任务状态看板（默认关闭） |
+| `--screen-port` / `--no-screen` | `/dev/ttyS3` / `False` | str/bool | 淘晶驰串口屏独立串口设备与禁用开关（默认开启） |
 | `--list-ports` | - | action | 列出主机所有可用串口设备并退出 |
 
 ### 2. 常用启动命令
 
 ```bash
-# 1. 默认最简启动（启用串口 /dev/ttyS1 + 双摄 QR 4 与物料 /dev/video0）
-python run_upper.py
+# 1. 默认最简启动（启用串口 /dev/ttyS1 + 串口屏 /dev/ttyS3 + 双摄预览，自动读取 config.yaml）
+uv run python run_upper.py
 
-# 2. 单摄像头模式（跳过二维码，仅使用物块相机 /dev/video0 与串口）
-python run_upper.py --no-qr
+# 2. 无显示屏主机无头后台运行（关闭全部桌面窗口，仅保留视觉识别与串口/串口屏）
+uv run python run_upper.py --no-show-cameras
 
-# 3. 调整任务码广播持续时间（例如确认后广播 8 秒）
-python run_upper.py --qr-send-duration 8.0
+# 3. 启用双启动区标定与赛道分区（支持下位机 0x08=1/2 切换启动区并上报 0x09）
+uv run python run_upper.py --calib ipm_calibration1.json --zones track_zones1.yaml --calib-2 ipm_calibration2.json --zones-2 track_zones2.yaml
 
-# 4. 离线视觉调试（不打开串口，仅在屏幕显示识别画面）
-python run_upper.py --no-serial
+# 4. 调整任务码广播持续时间（例如确认后广播 8 秒）
+uv run python run_upper.py --qr-send-duration 8.0
 
-# 5. 独立调试数字 1、2、3 与圆环加权融合算法（单模块测试，不影响主流程）
-python digit_detector.py
+# 5. 离线视觉调试（不打开串口，仅在屏幕显示识别画面）
+uv run python run_upper.py --no-serial --no-screen
+
+# 6. 独立调试数字 1、2、3 与圆环加权融合算法（单模块测试，不影响主流程）
+uv run python scripts/digit_detector.py
 ```
 
 ---
@@ -76,8 +85,8 @@ PAYLOAD 的首字节为 **消息类型 ID**：
 | `0x05` | MSG_GRIPPER_COUNT | 下位机 → 上位机 | 抓取与放置统计更新（加减计数或同步） |
 | `0x06` | MSG_QR_RESET | 下位机 → 上位机 | 刷新二维码识别状态，重新开始扫码 |
 | `0x07` | MSG_TASK_RX | 下位机 → 上位机 | 下位机上报二维码任务码信息（单次重启最多接受 5 次，并同步更新 UI） |
-| `0x08` | MSG_QR_CAM_MODE_CMD | 下位机 → 上位机 | QR 摄像头工作模式切换指令（`0`=QR 识别 / `1`=黑色障碍物识别） |
-| `0x09` | MSG_OBSTACLE_ZONE | 上位机 → 下位机 | 黑色障碍物所在地图分区编号（`0 ~ 15`，协议已实现，暂未在主循环发送） |
+| `0x08` | MSG_QR_CAM_MODE_CMD | 下位机 → 上位机 | QR 摄像头工作模式切换指令（`0`=QR 识别 / `1`=启动区1障碍物识别 / `2`=启动区2障碍物识别） |
+| `0x09` | MSG_OBSTACLE_ZONE | 上位机 → 下位机 | 黑色障碍物 5×5 地图矩阵行列坐标上报（`[0x09, row, col]`，先行后列 `0 ~ 4`，由 `R1~R13` 查表映射） |
 
 ---
 
@@ -217,20 +226,49 @@ PAYLOAD 的首字节为 **消息类型 ID**：
 - `msg_id`: 固定 `0x08`
 - `mode`:
   - `0x00`: 切换为 QR 二维码识别模式
-  - `0x01`: 切换为黑色圆柱障碍物识别模式（使用 `config.yaml` 中 `obstacle` 与 `perspective` 参数检测并可视化）
+  - `0x01`: 从**启动区 1** 开始进行黑色圆柱障碍物识别与分区上报（加载 `start_zones.zone1` / `--calib` + `--zones`，即 `ipm_calibration1.json` + `track_zones1.yaml`）
+  - `0x02`: 从**启动区 2** 开始进行黑色圆柱障碍物识别与分区上报（加载 `start_zones.zone2` / `--calib-2` + `--zones-2`，即 `ipm_calibration2.json` + `track_zones2.yaml`）
 
 ---
 
-### 9. MSG_OBSTACLE_ZONE (0x09) — 黑色障碍物地图分区上报
+### 9. MSG_OBSTACLE_ZONE (0x09) — 黑色障碍物 5×5 地图行列坐标上报
 
-上位机发送给下位机，输出黑色障碍物所在的地图分区编号（地图共划分 `0 ~ 15` 个分区）。
+上位机发送给下位机，输出黑色障碍物所在 5×5 场地矩阵的**先行后列**坐标（由多边形分区 `R1 ~ R13` 查表转换为旋转 180° 后的下位机地图 `[行][列]` 坐标）。
 
 ```text
-[msg_id(1B)] [zone_id(1B)]
+[msg_id(1B)] [row(1B)] [col(1B)]
 ```
 - `msg_id`: 固定 `0x09`
-- `zone_id` (uint8): 地图分区编号，有效范围 `0 ~ 15`（`0x00 ~ 0x0F`）
-- **当前状态**: 协议编解码（`SerialSender.send_obstacle_zone(zone_id)`）已实现；由于障碍物落点到 `0 ~ 15` 分区的映射判断尚未实现，上位机主循环目前仅运行检测与显示，**暂不发送该帧**。
+- `row` (uint8): 5×5 矩阵行号（`0 ~ 4`）
+- `col` (uint8): 5×5 矩阵列号（`0 ~ 4`）
+- **当前状态**: 已在主循环接入发送（`SerialSender.send_obstacle_zone(zone_id)` 自动查表调用 `send_obstacle_grid(row, col)`）。当 QR 摄像头处于障碍物模式（`0x08` 设为 `1` 或 `2`）且对应启动区已加载分区 YAML（`track_zones1.yaml` / `track_zones2.yaml`）时，上位机按 `--send-interval` 周期将落入 `R1 ~ R13` 分区内的障碍物以 `[0x09, row, col]` 实时上报给下位机。
+
+#### R1 ~ R13 与 5×5 矩阵坐标映射表（先行后列）
+
+| R 分区 | 矩阵坐标 `[row][col]` | `0x09` 载荷字节 | 参考位置 |
+|:---:|:---:|:---:|:---|
+| **R1** | `[3][0]` | `09 03 00` | 二维码与启动区 1 之间 |
+| **R2** | `[4][1]` | `09 04 01` | 启动区 1 与原料区之间 |
+| **R3** | `[4][3]` | `09 04 03` | 原料区与右下角之间 |
+| **R4** | `[3][4]` | `09 03 04` | 暂存区与右下角之间 |
+| **R5** | `[1][4]` | `09 01 04` | 右上角与暂存区之间 |
+| **R6** | `[0][3]` | `09 00 03` | 粗加工与右上角之间 |
+| **R7** | `[0][1]` | `09 00 01` | 启动区 2 与粗加工之间 |
+| **R8** | `[1][0]` | `09 01 00` | 启动区 2 与二维码之间 |
+| **R9** | `[2][1]` | `09 02 01` | 二维码与中心之间 |
+| **R10** | `[3][2]` | `09 03 02` | 中心与原料区之间 |
+| **R11** | `[2][3]` | `09 02 03` | 中心与暂存区之间 |
+| **R12** | `[1][2]` | `09 01 02` | 粗加工与中心之间 |
+| **R13** | `[2][2]` | `09 02 02` | 正中心 |
+
+```text
+列号    0       1        2        3       4
+行0  启动区2   R7      粗加工     R6     右上
+行1    R8    固定障碍    R12    固定障碍   R5
+行2  二维码     R9     中心(R13)  R11    暂存区
+行3    R1    固定障碍    R10    固定障碍   R4
+行4  启动区1   R2      原料区     R3     右下
+```
 
 ---
 
@@ -289,9 +327,23 @@ void parse_payload(uint8_t* payload, uint16_t len) {
             break;
         }
 
+        case 0x09: { // MSG_OBSTACLE_ZONE (5x5 地图行列坐标，先行后列 0~4)
+            if (len < 3) return;
+            uint8_t row = payload[1];
+            uint8_t col = payload[2];
+            process_obstacle_grid(row, col);
+            break;
+        }
+
         default:
             break;
     }
+}
+
+// 下位机切换 QR 摄像头模式示例（0=QR, 1=启动区1障碍物, 2=启动区2障碍物）
+void set_qr_cam_mode(uint8_t mode) {
+    uint8_t payload[2] = {0x08, mode};
+    rdlc_send(payload, 2);
 }
 
 // 下位机上报抓取/放置计数的发送封装示例

@@ -43,14 +43,17 @@
 # 1. 标准实机启动（自动读取 config.yaml，默认显示双摄像头画面与串口屏，关闭 HDMI 状态看板 UI）
 uv run python run_upper.py
 
-# 2. 开启 HDMI 全屏任务状态看板 UI
+# 2. 无显示屏主机无头运行（关闭双摄像头预览窗口与 HDMI UI，仅保留识别、串口与串口屏）
+uv run python run_upper.py --no-show-cameras
+
+# 3. 开启 HDMI 全屏任务状态看板 UI
 uv run python run_upper.py --hdmi
 
-# 3. 启用 IPM 标定与赛道分区，支持 0x08 切换至障碍物模式后上报 0x09 分区编号
-uv run python run_upper.py --calib ipm_calibration.json --zones track_zones.yaml
+# 3. 启用双启动区标定与赛道分区，支持 0x08=1/2 分别按启动区1/2映射上报 0x09 行列坐标 [row, col]
+uv run python run_upper.py --calib ipm_calibration1.json --zones track_zones1.yaml --calib-2 ipm_calibration2.json --zones-2 track_zones2.yaml
 
-# 4. 初始直接进入障碍物检测模式（本地无串口/无大屏调试）
-uv run python run_upper.py --qr-cam-mode obstacle --calib ipm_calibration.json --zones track_zones.yaml --no-serial --no-screen
+# 4. 初始直接进入启动区 2 障碍物检测模式（本地无串口/无大屏调试）
+uv run python run_upper.py --qr-cam-mode obstacle2 --calib-2 ipm_calibration2.json --zones-2 track_zones2.yaml --no-serial --no-screen
 
 # 5. 单目模式（禁用 QR 摄像头，仅保留物料/圆环摄像头 + 串口）
 uv run python run_upper.py --no-qr
@@ -72,12 +75,13 @@ uv run python run_upper.py --list-ports
 | `--screen-port` / `--screen-baudrate` / `--no-screen` | 淘晶驰串口屏独立串口、波特率（115200）或禁用串口屏 |
 | `--mode {block,ring}` | 块摄像头初始模式（可被下位机 `0x04` 帧覆盖） |
 | `--block-move-threshold` / `--block-move-window` | 物块位置变化检测位移阈值（默认 `6.0 px`）与固定时间窗（默认 `0.5 s`） |
-| `--qr-cam-mode {qr,obstacle}` | QR 摄像头初始模式（可被下位机 `0x08` 帧覆盖） |
-| `--calib <json>` / `--zones <yaml>` | 障碍物俯视单应性标定文件与多边形分区文件 |
+| `--qr-cam-mode {qr,obstacle,obstacle1,obstacle2}` | QR 摄像头初始模式：`qr`(0) / `obstacle`、`obstacle1`(1) / `obstacle2`(2)，可被下位机 `0x08` 帧覆盖 |
+| `--calib` / `--zones`（以及 `--calib-2` / `--zones-2`） | 启动区 1 与启动区 2 各自对应的 IPM 标定 JSON 与多边形分区 YAML |
+| `--show-cameras` / `--preview` / `--no-show-cameras` / `--no-preview` | 开启或关闭双摄像头 OpenCV 预览窗口（默认开启；无显示屏主机可传 `--no-show-cameras` 关闭） |
 | `--hdmi` / `--display` / `--no-display` / `--no-hdmi` | 开启或关闭 HDMI 任务状态看板 UI（默认关闭，仅保留双摄像头画面与串口屏） |
 | `--no-fullscreen` | 开启 `--hdmi` 时将状态监视窗口改为 1280×720 窗口模式 |
 
-**运行时快捷键**（激活任意 OpenCV 窗口时可用）：`ESC` 安全退出、`m` 切换 `BLOCK/RING`、`o` 切换 `QR/OBSTACLE`、`r` 重置 QR 状态与 `0x07` 锁、`p` 打印当前帧目标、`1/2/3/4` 调计数、`f` 切换全屏。
+**运行时快捷键**（激活任意 OpenCV 窗口时可用）：`ESC` 安全退出、`m` 切换 `BLOCK/RING`、`o` 循环切换 `QR -> OBSTACLE-Z1 -> OBSTACLE-Z2`、`r` 重置 QR 状态与 `0x07` 锁、`p` 打印当前帧目标、`1/2/3/4` 调计数、`f` 切换全屏。
 
 ---
 
@@ -98,9 +102,12 @@ uv run python run_upper.py --list-ports
 - **作用**：左右分屏交互式进行 4 点逆透视变换（Inverse Perspective Mapping），支持矩形/菱形 BEV 输出、自动检测赛场标定正方形、视频/图片/摄像头实时标定，以及批量目录图片生成俯视图。
 
 ```bash
-uv run python scripts/ipm_calibration.py --image raw_images/digits_10.jpeg --dst-mode diamond --out-size 1200x1000 --save-calib ipm_calibration.json
-uv run python scripts/ipm_calibration.py --video test.mp4 --dst-mode diamond --out-size 1200x1000
+# 交互启动（终端自动询问启动区 1/2，默认保存到 ipm_calibration1/2.json 与 ipm_bev_zone1/2.png）
 uv run python scripts/ipm_calibration.py --camera 4
+
+# 或通过 --start-zone 指定启动区（跳过询问）
+uv run python scripts/ipm_calibration.py --start-zone 2 --image raw_images/digits_10.jpeg --dst-mode diamond --out-size 1200x1000
+uv run python scripts/ipm_calibration.py --video test.mp4 --dst-mode diamond --out-size 1200x1000
 uv run python scripts/ipm_calibration.py --batch "raw_images/digits_*.jpeg" --calib ipm_calibration.json --output-dir ipm_bev_output --save-compare
 ```
 
@@ -125,8 +132,10 @@ uv run python scripts/perspective_tuner.py --image raw_images/digits_10.jpeg --n
 - **作用**：在生成的 BEV 俯视图上鼠标左键点击绘制任意多边形赛道分区，支持重命名、撤销、删除与导出标准 YAML（如 `track_zones.yaml`）。
 
 ```bash
-uv run python scripts/polygon_zones.py --image ipm_bev_output/01_uploaded_media_11_1796544038967_bev.jpg --output track_zones.yaml
+# 交互启动（终端自动询问启动区 1/2，默认保存到 track_zones1.yaml / track_zones2.yaml）
 uv run python scripts/polygon_zones.py
+uv run python scripts/polygon_zones.py --start-zone 2 --image ipm_bev_zone2.png
+uv run python scripts/polygon_zones.py --image ipm_bev_output/01_uploaded_media_11_1796544038967_bev.jpg --output track_zones1.yaml
 ```
 
 **常用操作**：左键添加顶点（靠近起点闭合）、右键/`z` 撤销顶点、`Enter`/`Space` 闭合当前多边形、`n` 重命名最近分区、`d` 删除最近分区、`s` 保存 YAML、`p` 终端打印 YAML、`ESC`/`q` 退出。
@@ -149,7 +158,7 @@ uv run python scripts/obstacle_tuner.py --image raw_images/digits_74.jpeg --no-g
 
 ### 2.5 `scripts/detect_obstacle.py`（黑色障碍物独立检测与分区验证工具）
 
-- **作用**：直接复用 `upper_machine.obstacle` 与 `config.yaml`，支持摄像头、视频文件、单张图片、通配符批量图片测试，支持叠加 BEV 俯视投影、多边形分区判定与导出对比视频/复核图，并可选连接串口上报 `0x09` 分区号。
+- **作用**：直接复用 `upper_machine.obstacle` 与 `config.yaml`，支持摄像头、视频文件、单张图片、通配符批量图片测试，支持叠加 BEV 俯视投影、多边形分区判定与导出对比视频/复核图，并可选连接串口以 `[0x09, row, col]` 上报障碍物所在 5×5 矩阵行列坐标。
 
 ```bash
 uv run python scripts/detect_obstacle.py
@@ -196,7 +205,7 @@ uv run python scripts/block_mask_viewer.py --image raw_images/digits_10.jpeg --l
 
 # 2. 静态图片：按单分量指定并无界面导出两张 0/255 二值掩模及对比图
 uv run python scripts/block_mask_viewer.py -i raw_images/digits_10.jpeg \
-    --h-min 46 --h-max 78 --s-min 55 --s-max 255 --v-min 35 --v-max 255 \
+    --h-min 46 --h-max 78 --s-min 100 --s-max 255 --v-min 35 --v-max 255 \
     --save-dir mask_output --no-gui
 
 # 3. 实时摄像头：指定设备号或默认沿用 config.yaml 中的 camera.block_camera

@@ -124,6 +124,21 @@ class TestBlockMaskExtraction(unittest.TestCase):
         self.assertEqual(int(np.count_nonzero(logic_mask[360:440, 260:340])), 0)
         self.assertEqual(int(np.count_nonzero(logic_mask[135:225, 375:465])), 0)
 
+    def test_black_mode_rejects_dark_green_high_chroma(self):
+        frame = np.full((480, 640, 3), 210, dtype=np.uint8)
+        # Dark shaded green block (V≈52, S≈172, chroma=35 > 22) should NOT be treated as black
+        cv2.circle(frame, (440, 140), 50, (23, 52, 17), -1)
+        # Real low-V black block with minor tint (V≈37, S≈83, chroma=12 <= 22)
+        cv2.circle(frame, (200, 180), 45, (37, 25, 36), -1)
+
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        lower = np.array([0, 0, 0], dtype=np.uint8)
+        upper = np.array([180, 255, 58], dtype=np.uint8)
+        _, _, blocks = extract_block_masks_with_hsv(
+            hsv, lower, upper, frame=frame, logic_mode="black", color_name="black",
+        )
+        self.assertEqual(len(blocks), 1)
+        self.assertAlmostEqual(blocks[0].cx, 200, delta=2)
 
 class TestBlockMaskViewerCli(unittest.TestCase):
     def test_cli_headless_saves_two_binary_masks(self):

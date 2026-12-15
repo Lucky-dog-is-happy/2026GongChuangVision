@@ -78,9 +78,9 @@ COLOR_HSV = {
         "upper": np.array([38, 255, 255]),
         "bgr": (0, 255, 255),
     },
-    # 绿色：H 下限从 46 起步避开黄光，上限 78 避开青蓝，V 下限放宽至 35 彻底解决墨绿吃光
+    # 绿色：H 下限 46 避开黄光、上限 78 避开青蓝；S 下限收至 100 隔离赛场外低饱和度灰绿地垫 (S<=82)，V 下限 35 兼容暗绿
     "green": {
-        "lower": np.array([46, 55, 35]),
+        "lower": np.array([46, 100, 35]),
         "upper": np.array([78, 255, 255]),
         "bgr": (0, 255, 0),
     },
@@ -108,6 +108,7 @@ COLOR_HSV = {
 BLACK_VEHICLE_CUTOFF_Y = 320  # 480p 基准下底盘阴影截断 Y 坐标（大于该行像素不参与黑色提取）
 BLACK_CORE_V_MAX = 70         # 核心采样圆区平均亮度 V 上限（排除浅色反光干扰）
 BLACK_CORE_RATIO_MIN = 0.50   # 核心采样圆区内黑像素（V <= 70）最小占比，排除空心黑环
+BLACK_CORE_CHROMA_MAX = 22.0  # 核心区色度 (V*S/255 ≈ max(RGB)-min(RGB)) 上限，排除暗光下高饱和彩色物块（如暗绿）误判为黑
 BLACK_MIN_ASPECT_RATIO = 0.50 # 黑色轮廓最小外接矩形短长边比
 BLACK_MIN_FILL_RATIO = 0.48   # 轮廓面积 / 最小外接圆面积 最小填充度
 BLACK_MIN_SOLIDITY = 0.80     # 轮廓面积 / 凸包面积 最小实心度

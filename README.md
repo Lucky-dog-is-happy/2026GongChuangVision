@@ -70,16 +70,19 @@ uv sync
 
 ### 1. 常用模式快速指令
 
-#### 场景 A：默认标准实机启动（比赛/全功能联调）
-启用双摄像头（QR码扫描 `4` + `/dev/video0` 物料相机，**默认显示双摄像头预览画面**）、下位机串口通信（`/dev/ttyS1` 115200）以及**淘晶驰串口屏显示（`/dev/ttyS3` 115200）**，**HDMI 全屏任务状态 UI 看板默认关闭**：
+#### 场景 A：默认标准实机启动（比赛/桌面调试）
+启用双摄像头（QR码扫描 `4` + `/dev/video0` 物料相机，**默认开启双摄像头预览画面**）、下位机串口通信（`/dev/ttyS1` 115200）以及**淘晶驰串口屏显示（`/dev/ttyS3` 115200）**，**HDMI 全屏任务状态 UI 看板默认关闭**：
 ```bash
 uv run python run_upper.py
 ```
 
-#### 场景 B：开启 HDMI 全屏状态 UI 看板（外接大屏调试）
-若需要额外在 HDMI 显示器上弹出全屏任务码与抓取/放置状态看板（`Task & Gripper Status Monitor`），可传入 `--hdmi`（或 `--display`）：
+#### 场景 B：无显示屏无头运行 / 开启 HDMI 状态 UI 看板
+若部署在无显示屏主机上，可传入 `--no-show-cameras`（或 `--no-preview`）关闭双摄像头预览窗口；若需要额外弹出全屏任务码与抓取/放置状态看板（`Task & Gripper Status Monitor`），可传入 `--hdmi`（或 `--display`）：
 ```bash
-# 开启完整 HDMI 状态看板 UI（全屏）
+# 无显示屏主机无头后台运行（关闭所有桌面 GUI 窗口，仅保留识别、下位机串口与串口屏）
+uv run python run_upper.py --no-show-cameras
+
+# 开启完整 HDMI 状态看板 UI（全屏，同时保留双摄像头预览）
 uv run python run_upper.py --hdmi
 
 # 开启 HDMI 状态看板 UI，但改为 1280×720 窗口化
@@ -95,7 +98,7 @@ uv run python run_upper.py --no-qr
 #### 场景 D：纯黑环与数字识别测试（自适应小半径 r>=60）
 强制初始处于圆环识别模式，自动检测最多 3 个黑环并定向识别内部数字 1、2、3：
 ```bash
-# 桌面单目免串口快速验证（开启 HDMI 预览）
+# 桌面单目免串口快速验证（开启 HDMI 看板）
 uv run python run_upper.py --mode ring --no-qr --no-serial --no-screen --hdmi --block-camera 0
 
 # 实机全功能黑环测试
@@ -151,13 +154,15 @@ uv run python run_upper.py --list-ports
    ```bash
    uv run python scripts/capture_photo.py --camera 2 --prefix digits
    ```
-6. **障碍物标定与分区验证工具链**：
+6. **双启动区障碍物标定与分区验证工具链**（启动交互询问 `1/2` 或传 `--start-zone {1,2}`）：
    ```bash
-   uv run python scripts/ipm_calibration.py --image raw_images/digits_10.jpeg --dst-mode diamond --out-size 1200x1000
-   uv run python scripts/polygon_zones.py --image ipm_bev_output/01_uploaded_media_11_1796544038967_bev.jpg --output track_zones.yaml
+   uv run python scripts/ipm_calibration.py --start-zone 1 --camera 4 --dst-mode diamond --out-size 1200x1000
+   uv run python scripts/polygon_zones.py --start-zone 1 --image ipm_bev_zone1.png
    uv run python scripts/obstacle_tuner.py --camera 4
-   uv run python scripts/detect_obstacle.py
+   uv run python scripts/detect_obstacle.py --start-zone 1
    ```
+7. **无显示屏主机部署与开机自启指南**：
+   - 完整部署流程参阅 [`docs/headless_deploy_guide.pdf`](docs/headless_deploy_guide.pdf)，服务模板位于 [`deploy/gongchuang-upper.service`](deploy/gongchuang-upper.service)。
 
 ---
 
@@ -176,6 +181,9 @@ uv run python run_upper.py --list-ports
 | `--send-interval` | `0.5` | float | 串口向 MCU 周期性上报数据的间隔时间（秒） |
 | `--qr-send-duration` | `5.0` | float | 二维码确认后广播任务码的持续秒数（0 代表仅单次立即发送） |
 | `--mode` | `block` | choice | 初始识别模式：`block`（物料色块）/ `ring`（黑环与数字） |
+| `--qr-cam-mode` | `qr` | choice | QR 摄像头初始模式：`qr`(0) / `obstacle`·`obstacle1`(1) / `obstacle2`(2) |
+| `--calib` / `--zones` | `ipm_calibration1.json` / `track_zones1.yaml` | str | 启动区 1 标定 JSON 与多边形分区 YAML（`0x08=1`） |
+| `--calib-2` / `--zones-2` | `ipm_calibration2.json` / `track_zones2.yaml` | str | 启动区 2 标定 JSON 与多边形分区 YAML（`0x08=2`） |
 | `--block-min-radius` | `20` | int | 物料色块最小半径（px） |
 | `--block-max-radius` | `150` | int | 物料色块最大半径（px） |
 | `--block-move-threshold` | `6.0` | float | 固定时间窗内判定物块位置变化的像素位移阈值（px） |
@@ -186,6 +194,8 @@ uv run python run_upper.py --list-ports
 | `--ring-param2` | `0.62` | float | 霍夫圆变换圆度/完美度阈值（HOUGH_GRADIENT_ALT，0.0~1.0） |
 | `--digit-min-conf` | `0.55` | float | 环内数字识别置信度底线门槛（低于该值不作为有效环目标上报） |
 | `--flip-h` / `--flip-v` | `False` | bool | 水平或垂直翻转物料摄像头画面 |
+| `--show-cameras` / `--preview` | `True` | bool | 开启双摄像头 OpenCV 预览窗口（默认开启） |
+| `--no-show-cameras` / `--no-preview` | `False` | bool | 关闭双摄像头 OpenCV 预览窗口（无显示屏部署推荐） |
 | `--hdmi` / `--display` | `False` | bool | 开启 HDMI 全屏任务码与机械臂抓取/放置状态看板 UI（默认关闭） |
 | `--no-display` / `--no-hdmi` | `True` | bool | 关闭 HDMI 状态看板 UI（默认状态，仅保留双摄像头画面与串口屏） |
 | `--no-fullscreen` | `False` | bool | 开启 `--hdmi` 时，将监控屏以 1280×720 窗口化模式运行 |
@@ -197,7 +207,7 @@ uv run python run_upper.py --list-ports
 
 ## 四、上下位机通信协议 (RDLC 概要)
 
-完整串口通信规范请详细参阅工程文档：[`docs/serial_protocol_upper_lower.md`](docs/serial_protocol_upper_lower.md)。
+完整串口通信规范请详细参阅工程文档：[`docs/serial_protocol_upper_lower.md`](docs/serial_protocol_upper_lower.md) 与 [`docs/serial_protocol_upper_lower.pdf`](docs/serial_protocol_upper_lower.pdf)。
 
 ### 1. 链路层帧格式 (RDLC)
 所有数据均以帧为单位传输，具备严格的头尾边界与 CRC-16/Modbus 校验：
@@ -221,8 +231,8 @@ HEAD(0xC0) | SRC(1B) | DST(1B) | LEN_LO(1B) | LEN_HI(1B) | PAYLOAD(0~128B) | CRC
 | `0x05` | **MSG_GRIPPER_COUNT** | 下位机 $\to$ 上位机 | **抓取与放置统计更新**：<br>`[0x05] [action(1B)]`<br>• `0x01` 抓取+1, `0x02` 抓取-1, `0x03` 放置+1, `0x04` 放置-1, `0x05` 清零<br>• `[0x05] [0x10] [pick(1B)] [place(1B)]` 绝对值精确同步 |
 | `0x06` | **MSG_QR_RESET** | 下位机 $\to$ 上位机 | **刷新/重新识别二维码**：<br>`[0x06] [0x01]`（清空本地与下位机 `0x07` 发来的任务码并重新开启二维码相机扫描） |
 | `0x07` | **MSG_TASK_RX** | 下位机 $\to$ 上位机 | **下位机上报二维码任务码**：<br>`[0x07] [UTF-8 string bytes...]`（如 `156+123+516+231` 或 12 位数字；优先级高于本地 QR，立即更新 UI，单次重启最多接受 5 次有效帧，可被 `0x06` 清空当前值） |
-| `0x08` | **MSG_QR_CAM_MODE_CMD** | 下位机 $\to$ 上位机 | **QR 摄像头模式切换**：<br>`[0x08] [mode(1B)]`（`0x00`=QR 识别，`0x01`=黑色障碍物识别） |
-| `0x09` | **MSG_OBSTACLE_ZONE** | 上位机 $\to$ 下位机 | **黑色障碍物地图分区上报**：<br>`[0x09] [zone_id(1B)]`（`0 ~ 15` 表示地图分区；协议已就绪，分区判断待实现故暂不发送） |
+| `0x08` | **MSG_QR_CAM_MODE_CMD** | 下位机 $\to$ 上位机 | **QR 摄像头模式切换**：<br>`[0x08] [mode(1B)]`（`0x00`=QR 识别，`0x01`=启动区 1 黑色障碍物，`0x02`=启动区 2 黑色障碍物） |
+| `0x09` | **MSG_OBSTACLE_ZONE** | 上位机 $\to$ 下位机 | **黑色障碍物 5×5 地图行列坐标上报**：<br>`[0x09] [row(1B)] [col(1B)]`（先行后列 `0 ~ 4`，由多边形分区 `R1 ~ R13` 按下位机 5×5 矩阵查表映射后上报） |
 
 ---
 
@@ -232,6 +242,6 @@ HEAD(0xC0) | SRC(1B) | DST(1B) | LEN_LO(1B) | LEN_HI(1B) | PAYLOAD(0~128B) | CRC
 
 - **`ESC`** 或 **`q`**：安全退出所有相机线程与程序；
 - **`m`**：在 **物块检测 (BLOCK)** 与 **黑环/数字检测 (RING)** 模式间手动来回切换；
-- **`o`**：在 **QR 二维码识别** 与 **黑色障碍物识别** 模式间手动切换 `qr-camera`；
+- **`o`**：循环切换 `qr-camera` 工作模式（**QR 二维码识别 $\to$ 启动区 1 障碍物 $\to$ 启动区 2 障碍物 $\to$ QR**）；
 - **`p`**：在终端打印当前帧检测到的目标详细数据（坐标、半径、置信度与数字编号）；
 - **`r`**：手动重置二维码识别状态，重新唤起二维码扫描相机与待识别大屏卡片。

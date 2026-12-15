@@ -38,9 +38,12 @@ QR 摄像头扩展模式（MSG_QR_CAM_MODE_CMD = 0x08）
 
 # ── 标准库与环境变量初始化（关闭多余 Qt/OpenCV 日志，强制 X11 后端） ──────────
 import argparse
+from dataclasses import dataclass
 import os
 from pathlib import Path
+import signal
 import sys
+import threading
 import time
 
 os.environ["QT_QPA_PLATFORM"] = "xcb"
@@ -48,6 +51,7 @@ os.environ["OPENCV_LOG_LEVEL"] = "SILENT"
 os.environ["QT_LOGGING_RULES"] = "qt.qpa.fonts.warning=false"
 
 import cv2
+import numpy as np
 
 # ── 包内功能模块导入 ──────────────────────────────────────────────────────────
 from .block_tracker import BlockMotionTracker
@@ -84,9 +88,12 @@ from .serial_comm import (
     OBSTACLE_ZONE_MAX,
     OBSTACLE_ZONE_MIN,
     QR_CAM_MODE_OBSTACLE,
+    QR_CAM_MODE_OBSTACLE_1,
+    QR_CAM_MODE_OBSTACLE_2,
     QR_CAM_MODE_QR,
     SerialSender,
     TaskRxLimiter,
+    zone_id_to_grid,
 )
 from .status_display import TaskDisplay
 from .screen_serial import ScreenSerialConfig, ScreenSerialDisplay
@@ -95,6 +102,109 @@ from .yolo_block import YoloBlockDetector
 
 # DEFAULT_CONFIG_PATH: 仓库根目录默认 config.yaml 路径
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.yaml"
+
+
+@dataclass
+class ObstacleProfile:
+    """单个启动区对应的障碍物检测、IPM 俯视矩阵与赛道多边形分区配置集合。"""
+    slot: int
+    cfg: ObstacleDetectorConfig
+    homography: np.ndarray
+    td_size: tuple[int, int]
+    zones: list[ZonePolygon]
+    calib_path: Path | None = None
+    zones_path: Path | None = None
+
+
+def _is_obstacle_mode(qr_cam_mode: int) -> bool:
+    """判断 QR 摄像头当前是否处于任意启动区的黑色障碍物检测模式（1 或 2）。"""
+    return qr_cam_mode in (QR_CAM_MODE_OBSTACLE_1, QR_CAM_MODE_OBSTACLE_2)
+
+
+def _qr_cam_mode_label(qr_cam_mode: int) -> str:
+    """返回 QR 摄像头工作模式的可读标签。"""
+    if qr_cam_mode == QR_CAM_MODE_OBSTACLE_1:
+        return "OBSTACLE-Z1"
+    if qr_cam_mode == QR_CAM_MODE_OBSTACLE_2:
+        return "OBSTACLE-Z2"
+    return "QR"
+
+
+def _parse_initial_qr_cam_mode(val: str) -> int:
+    """将命令行/YAML 字符串模式映射为 QR 摄像头整数模式常量（0/1/2）。"""
+    norm = str(val).strip().lower()
+    if norm in ("obstacle", "obstacle1", "1"):
+        return QR_CAM_MODE_OBSTACLE_1
+    if norm in ("obstacle2", "2"):
+        return QR_CAM_MODE_OBSTACLE_2
+    return QR_CAM_MODE_QR
+
+
+def _resolve_existing_file(raw_path: str | None, root_dir: Path) -> Path | None:
+    """解析路径（优先当前工作目录，其次仓库根目录），仅当文件实际存在时返回 Path。"""
+    if not raw_path:
+        return None
+    p = Path(raw_path)
+    if p.exists():
+        return p
+    if not p.is_absolute():
+        candidate = root_dir / p
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _build_obstacle_profile(
+    slot: int,
+    yaml_cfg: dict,
+    root_dir: Path,
+    calib_arg: str | None,
+    zones_arg: str | None,
+    frame_size: tuple[int, int],
+    *,
+    explicit_calib: bool = False,
+    explicit_zones: bool = False,
+) -> ObstacleProfile:
+    """加载指定启动区（1 或 2）的标定 JSON 与分区 YAML，构建障碍物检测上下文。"""
+    cfg = ObstacleDetectorConfig.from_dict(yaml_cfg)
+    calib_file = _resolve_existing_file(calib_arg, root_dir)
+    zones_file = _resolve_existing_file(zones_arg, root_dir)
+
+    if explicit_calib and calib_arg and calib_file is None:
+        print(f"[WARN] Start zone {slot} calib file not found: {calib_arg}", file=sys.stderr)
+    if explicit_zones and zones_arg and zones_file is None:
+        print(f"[WARN] Start zone {slot} zones file not found: {zones_arg}", file=sys.stderr)
+
+    # 若未找到指定标定文件但存在对应分区文件且尺寸与 config.yaml 不匹配，尝试自动匹配根目录下默认标定
+    if calib_file is None and zones_file is not None:
+        z_data = load_yaml_file(zones_file)
+        zw, zh = int(z_data.get("image_width", 0)), int(z_data.get("image_height", 0))
+        persp_cfg = (yaml_cfg or {}).get("perspective", {}) or {}
+        pw, ph = int(persp_cfg.get("out_width", 0)), int(persp_cfg.get("out_height", 0))
+        for fallback_name in (f"ipm_calibration{slot}.json", f"ipm_calibration_{slot}.json", "ipm_calibration.json"):
+            candidate = root_dir / fallback_name
+            if (zw, zh) != (pw, ph) and candidate.exists():
+                calib_file = candidate
+                break
+
+    if calib_file is not None:
+        apply_ipm_obstacle_overrides(cfg, calib_file)
+        homography, (td_w, td_h) = build_homography_from_ipm_json(calib_file, frame_size)
+    else:
+        homography, (td_w, td_h) = build_perspective_homography(yaml_cfg)
+
+    zones: list[ZonePolygon] = (
+        load_zones_from_yaml(zones_file, (td_w, td_h)) if zones_file is not None else []
+    )
+    return ObstacleProfile(
+        slot=slot,
+        cfg=cfg,
+        homography=homography,
+        td_size=(td_w, td_h),
+        zones=zones,
+        calib_path=calib_file,
+        zones_path=zones_file,
+    )
 
 
 def parse_camera_src(val: str) -> int | str:
@@ -131,6 +241,9 @@ def _yaml_defaults(cfg: dict) -> dict:
     blk = cfg.get("block", {}) or {}
     yolo_sec = cfg.get("yolo", {}) or {}
     ring = cfg.get("ring", {}) or {}
+    sz = cfg.get("start_zones", {}) or {}
+    sz1 = sz.get("zone1", {}) or {}
+    sz2 = sz.get("zone2", {}) or {}
 
     mapping = {
         "qr_camera": cam.get("qr_camera"),
@@ -148,6 +261,11 @@ def _yaml_defaults(cfg: dict) -> dict:
         "qr_send_duration": ser.get("qr_send_duration"),
         "mode": mode_sec.get("initial_mode"),
         "qr_cam_mode": mode_sec.get("initial_qr_cam_mode"),
+        "calib": sz1.get("calib"),
+        "zones": sz1.get("zones"),
+        "calib_2": sz2.get("calib"),
+        "zones_2": sz2.get("zones"),
+        "show_cameras": disp.get("show_cameras"),
         "no_display": disp.get("no_display"),
         "no_fullscreen": disp.get("no_fullscreen"),
         "screen_port": screen_sec.get("port"),
@@ -221,12 +339,16 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
     # ── 初始工作模式与障碍物标定/分区文件 ──
     parser.add_argument("--mode", choices=["block", "ring"], default="block",
                         help="Initial detection mode (lower board overrides via serial)")
-    parser.add_argument("--qr-cam-mode", choices=["qr", "obstacle"], default="qr",
-                        help="Initial qr-camera mode: qr (0) or obstacle (1) (lower board overrides via 0x08)")
-    parser.add_argument("--calib", type=str, default=None,
-                        help="Optional ipm_calibration.json path for obstacle top-down projection")
-    parser.add_argument("--zones", type=str, default=None,
-                        help="Optional polygon_zones.py YAML (e.g. track_zones.yaml) for obstacle zone lookup")
+    parser.add_argument("--qr-cam-mode", choices=["qr", "obstacle", "obstacle1", "obstacle2"], default="qr",
+                        help="Initial qr-camera mode: qr (0), obstacle/obstacle1 (1), or obstacle2 (2) (lower board overrides via 0x08)")
+    parser.add_argument("--calib", "--calib-1", dest="calib", type=str, default=None,
+                        help="Start zone 1 ipm_calibration JSON path (for 0x08=1)")
+    parser.add_argument("--zones", "--zones-1", dest="zones", type=str, default=None,
+                        help="Start zone 1 polygon_zones YAML path (for 0x08=1)")
+    parser.add_argument("--calib-2", dest="calib_2", type=str, default=None,
+                        help="Start zone 2 ipm_calibration JSON path (for 0x08=2)")
+    parser.add_argument("--zones-2", dest="zones_2", type=str, default=None,
+                        help="Start zone 2 polygon_zones YAML path (for 0x08=2)")
 
     # ── 物块检测参数（YOLO ONNX + 固定时间窗位移追踪） ──
     parser.add_argument("--yolo-model", type=str, default=str(YOLO_MODEL_PATH),
@@ -263,7 +385,11 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
     parser.add_argument("--flip-v", action="store_true",
                         help="Vertically flip camera frame (for inverted mounting)")
 
-    # ── HDMI 大屏状态面板开关（默认关闭，保留双摄像头窗口与串口屏） ──
+    # ── 摄像头预览窗与 HDMI 大屏状态面板开关（默认开启双摄预览、关闭 HDMI 看板；无屏可传 --no-show-cameras） ──
+    parser.add_argument("--show-cameras", "--preview", dest="show_cameras", action="store_true",
+                        help="Show OpenCV preview windows for QR/obstacle and block/ring cameras (enabled by default)")
+    parser.add_argument("--no-show-cameras", "--no-preview", dest="show_cameras", action="store_false",
+                        help="Disable OpenCV camera preview windows (for headless deployment)")
     parser.add_argument("--hdmi", "--display", dest="no_display", action="store_false",
                         help="Enable HDMI full-screen Task & Gripper Status Monitor (disabled by default)")
     parser.add_argument("--no-display", "--no-hdmi", dest="no_display", action="store_true",
@@ -278,7 +404,7 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
                         help="Serial screen baudrate (default 115200)")
     parser.add_argument("--no-screen", action="store_true",
                         help="Disable direct serial screen output")
-    parser.set_defaults(no_display=True)
+    parser.set_defaults(no_display=True, show_cameras=True)
     if yaml_cfg:
         defaults = _yaml_defaults(yaml_cfg)
         if "qr_camera" in defaults:
@@ -376,7 +502,7 @@ def main(argv: list[str] | None = None):
     else:
         print("Serial disabled.")
 
-    # ── 6. 初始化 YOLO 物块检测器、数字分类器、物块运动跟踪器、障碍物检测配置、IPM 俯视矩阵与赛道多边形分区 ──
+    # ── 6. 初始化 YOLO 物块检测器、数字分类器、物块运动跟踪器、双启动区障碍物标定与多边形分区 ──
     block_detector = YoloBlockDetector(
         model_path=args.yolo_model,
         conf=args.yolo_conf,
@@ -391,37 +517,66 @@ def main(argv: list[str] | None = None):
         move_threshold_px=args.block_move_threshold,
         window_sec=args.block_move_window,
     )
-    obs_cfg = ObstacleDetectorConfig.from_dict(yaml_cfg)
     root_dir = Path(__file__).resolve().parent.parent
-    calib_file = Path(args.calib) if args.calib else None
-    zones_file = Path(args.zones) if args.zones else None
-    # 自动匹配：若只传了 --zones 而未传 --calib，且分区图尺寸与 config.yaml 不匹配，则自动选用根目录 ipm_calibration.json
-    if calib_file is None and zones_file is not None and zones_file.exists():
-        z_data = load_yaml_file(zones_file)
-        zw, zh = int(z_data.get("image_width", 0)), int(z_data.get("image_height", 0))
-        persp_cfg = (yaml_cfg or {}).get("perspective", {}) or {}
-        pw, ph = int(persp_cfg.get("out_width", 0)), int(persp_cfg.get("out_height", 0))
-        default_ipm = root_dir / "ipm_calibration.json"
-        if (zw, zh) != (pw, ph) and default_ipm.exists():
-            calib_file = default_ipm
+    raw_argv = argv if argv is not None else sys.argv[1:]
+    explicit_calib1 = any(a == "--calib" or a == "--calib-1" or a.startswith("--calib=") or a.startswith("--calib-1=") for a in raw_argv)
+    explicit_zones1 = any(a == "--zones" or a == "--zones-1" or a.startswith("--zones=") or a.startswith("--zones-1=") for a in raw_argv)
+    explicit_calib2 = any(a == "--calib-2" or a.startswith("--calib-2=") for a in raw_argv)
+    explicit_zones2 = any(a == "--zones-2" or a.startswith("--zones-2=") for a in raw_argv)
 
-    if calib_file is not None and calib_file.exists():
-        apply_ipm_obstacle_overrides(obs_cfg, calib_file)
-        obs_homography, (td_w, td_h) = build_homography_from_ipm_json(calib_file, (args.width, args.height))
-    else:
-        obs_homography, (td_w, td_h) = build_perspective_homography(yaml_cfg)
-    obs_zones: list[ZonePolygon] = (
-        load_zones_from_yaml(zones_file, (td_w, td_h)) if (zones_file is not None and zones_file.exists()) else []
+    profile_1 = _build_obstacle_profile(
+        1,
+        yaml_cfg,
+        root_dir,
+        args.calib,
+        args.zones,
+        (args.width, args.height),
+        explicit_calib=explicit_calib1,
+        explicit_zones=explicit_zones1,
     )
+    profile_2 = _build_obstacle_profile(
+        2,
+        yaml_cfg,
+        root_dir,
+        args.calib_2,
+        args.zones_2,
+        (args.width, args.height),
+        explicit_calib=explicit_calib2,
+        explicit_zones=explicit_zones2,
+    )
+    if profile_2.calib_path is None and profile_2.zones_path is None:
+        # 若尚未配置启动区 2 专属标定或分区文件，安全回退到启动区 1 的上下文
+        profile_2 = ObstacleProfile(
+            slot=2,
+            cfg=profile_1.cfg,
+            homography=profile_1.homography,
+            td_size=profile_1.td_size,
+            zones=profile_1.zones,
+            calib_path=profile_1.calib_path,
+            zones_path=profile_1.zones_path,
+        )
+    obs_profiles: dict[int, ObstacleProfile] = {
+        QR_CAM_MODE_OBSTACLE_1: profile_1,
+        QR_CAM_MODE_OBSTACLE_2: profile_2,
+    }
+    for slot_id, prof in obs_profiles.items():
+        c_desc = prof.calib_path.name if prof.calib_path else "config.yaml:perspective"
+        z_desc = f"{prof.zones_path.name} ({len(prof.zones)} zone(s))" if prof.zones_path else "none"
+        print(f"Obstacle Profile {slot_id} (0x08={slot_id}): calib={c_desc} | zones={z_desc}")
 
-    # ── 7. 创建双摄像头 OpenCV 预览窗口、可选 HDMI 状态看板及淘晶驰串口屏 ──────
+    # ── 7. 创建可选摄像头预览窗口、可选 HDMI 状态看板及淘晶驰串口屏 ─────────
     WIN_QR = "QR / Obstacle Camera (ESC=quit, o=qr/obs, m=block/ring)"
     WIN_BLOCK = "Block/Ring Camera (ESC=quit, m=toggle mode, p=print)"
     WIN_DISPLAY = "Task & Gripper Status Monitor"
 
-    if qr_active:
-        cv2.namedWindow(WIN_QR)
-    cv2.namedWindow(WIN_BLOCK)
+    show_cameras = bool(args.show_cameras)
+    if show_cameras:
+        if qr_active:
+            cv2.namedWindow(WIN_QR)
+        cv2.namedWindow(WIN_BLOCK)
+        print("Camera Preview Windows: ENABLED (default; pass --no-show-cameras or --no-preview to disable)")
+    else:
+        print("Camera Preview Windows: DISABLED (--no-show-cameras)")
 
     task_display: TaskDisplay | None = None
     if not args.no_display:
@@ -436,6 +591,8 @@ def main(argv: list[str] | None = None):
         print(f"Status Display (HDMI UI): ENABLED ({'FULLSCREEN' if not args.no_fullscreen else 'WINDOWED'})")
     else:
         print("Status Display (HDMI UI): DISABLED (default; pass --hdmi or --display to enable)")
+
+    has_gui = show_cameras or (task_display is not None)
 
     screen_display: ScreenSerialDisplay | None = None
     if not args.no_screen and args.screen_port:
@@ -466,7 +623,7 @@ def main(argv: list[str] | None = None):
     rx_task_limiter = TaskRxLimiter(MAX_TASK_RX_PER_BOOT)  # 下位机 0x07 任务码限流锁
     rx_limit_warned = False       # 是否已打印过 0x07 配额耗尽警告
     mode = MODE_RING if args.mode == "ring" else MODE_BLOCK
-    qr_cam_mode = QR_CAM_MODE_OBSTACLE if args.qr_cam_mode == "obstacle" else QR_CAM_MODE_QR
+    qr_cam_mode = _parse_initial_qr_cam_mode(args.qr_cam_mode)
     obstacles: list[ObstacleInfo] = []  # 当前帧检测到的黑色障碍物列表
 
     def sync_ui_displays():
@@ -498,7 +655,8 @@ def main(argv: list[str] | None = None):
             print("[QR Reset] Cleared task code state (QR camera is disabled via --no-qr).")
             return
         if not qr_active:
-            cv2.namedWindow(WIN_QR)
+            if show_cameras:
+                cv2.namedWindow(WIN_QR)
             qr_active = cam_qr.start()
             if qr_active:
                 print(f"[QR Reset] QR camera re-activated and state cleared.")
@@ -507,16 +665,30 @@ def main(argv: list[str] | None = None):
         else:
             print("[QR Reset] State cleared (QR camera was already scanning).")
 
+    stop_requested = False
+    prev_sigterm_handler = None
+    if threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(_signum, _frame):
+            nonlocal stop_requested
+            stop_requested = True
+
+        prev_sigterm_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    hints = (
+        "ESC=quit  m=toggle mode  o=toggle qr/obstacle  p=print detections  r=reset QR"
+        if has_gui
+        else "Headless mode (Ctrl+C or SIGTERM to quit)"
+    )
     print(f"Running. Initial mode={'RING' if mode == MODE_RING else 'BLOCK'}, "
-          f"qr-cam={'OBSTACLE' if qr_cam_mode == QR_CAM_MODE_OBSTACLE else 'QR'}. "
+          f"qr-cam={_qr_cam_mode_label(qr_cam_mode)}. "
           f"QR broadcast={args.qr_send_duration}s @ every {args.qr_send_interval}s.\n"
-          "ESC=quit  m=toggle mode  o=toggle qr/obstacle  p=print detections  r=reset QR")
+          f"{hints}", flush=True)
 
     # ════════════════════════════════════════════════════════════════════════
     #  主视觉循环 (MAIN LOOP)
     # ════════════════════════════════════════════════════════════════════════
     try:
-        while True:
+        while not stop_requested:
             now = time.time()
 
             # ── A. 非阻塞轮询下位机串口指令（模式切换、复位、任务码下发、夹爪统计） ──
@@ -531,10 +703,7 @@ def main(argv: list[str] | None = None):
                 if events.new_qr_cam_mode is not None and events.new_qr_cam_mode != qr_cam_mode:
                     qr_cam_mode = events.new_qr_cam_mode
                     obstacles = []
-                    print(
-                        f"[RX] QR Cam Mode -> "
-                        f"{'OBSTACLE' if qr_cam_mode == QR_CAM_MODE_OBSTACLE else 'QR'}"
-                    )
+                    print(f"[RX] QR Cam Mode -> {_qr_cam_mode_label(qr_cam_mode)}")
 
                 if events.qr_reset:
                     print("[RX] Received MSG_QR_RESET (0x06) from lower board. Resetting QR scanner.")
@@ -593,22 +762,24 @@ def main(argv: list[str] | None = None):
                     time.sleep(0.005)
                 else:
                     consecutive_qr_fails = 0
-                    if qr_cam_mode == QR_CAM_MODE_OBSTACLE:
-                        # 障碍物检测模式：启用 IPM 投影与区域查找（有分区配置时最多保留前 2 个大目标）
+                    if _is_obstacle_mode(qr_cam_mode):
+                        active_prof = obs_profiles.get(qr_cam_mode, profile_1)
+                        # 障碍物检测模式：按当前启动区选用对应的 IPM 投影与分区查找（有分区配置时最多保留前 2 个大目标）
                         obstacles, display_qr, _ = detect_black_obstacles(
-                            frame_qr, obs_cfg, obs_homography,
-                            zones=obs_zones, max_obstacles=2 if obs_zones else None,
+                            frame_qr, active_prof.cfg, active_prof.homography,
+                            zones=active_prof.zones, max_obstacles=2 if active_prof.zones else None,
                         )
-                        draw_obstacles(display_qr, obstacles)
-                        zone_summary = (
-                            " | ".join(f"#{i}:{o.zone_name or 'outside'}" for i, o in enumerate(obstacles, 1))
-                            if obs_zones and obstacles else f"Found: {len(obstacles)}"
-                        )
-                        draw_status(display_qr, f"QR-Cam: OBSTACLE | {zone_summary}")
+                        if show_cameras:
+                            draw_obstacles(display_qr, obstacles)
+                            zone_summary = (
+                                " | ".join(f"#{i}:{o.zone_name or 'outside'}" for i, o in enumerate(obstacles, 1))
+                                if active_prof.zones and obstacles else f"Found: {len(obstacles)}"
+                            )
+                            draw_status(display_qr, f"QR-Cam: {_qr_cam_mode_label(qr_cam_mode)} | {zone_summary}")
                     else:
                         # 二维码识别模式：未确认且未被下位机 0x07 锁定时执行连续 3 帧一致防抖检测
                         obstacles = []
-                        display_qr = frame_qr.copy()
+                        display_qr = frame_qr.copy() if show_cameras else None
                         if not qr_confirmed and not rx_task_limiter.active:
                             results, points = qr_detector.detectAndDecode(frame_qr)
                             if results:
@@ -632,17 +803,20 @@ def main(argv: list[str] | None = None):
                                             qr_send_until = now + args.qr_send_duration
                                             task_code_sent = True
                                             qr_confirmed = True
-                                            # 保持 QR 摄像头常开常显，仅停止继续解码
+                                            # 保持 QR 摄像头常开，仅停止继续解码
                                             break
 
-                                    pts = pt.astype(int).reshape((-1, 1, 2))
-                                    cv2.polylines(display_qr, [pts], True, (0, 255, 0), 2)
-                                    cx, cy = pts[:, 0, :].mean(axis=0).astype(int)
-                                    cv2.putText(display_qr, f"QR: {text}", (cx, cy - 10),
-                                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                                    if show_cameras and display_qr is not None:
+                                        pts = pt.astype(int).reshape((-1, 1, 2))
+                                        cv2.polylines(display_qr, [pts], True, (0, 255, 0), 2)
+                                        cx, cy = pts[:, 0, :].mean(axis=0).astype(int)
+                                        cv2.putText(display_qr, f"QR: {text}", (cx, cy - 10),
+                                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
-                        draw_task_code(display_qr, last_task_code)
-                    cv2.imshow(WIN_QR, display_qr)
+                        if show_cameras and display_qr is not None:
+                            draw_task_code(display_qr, last_task_code)
+                    if show_cameras and display_qr is not None:
+                        cv2.imshow(WIN_QR, display_qr)
 
             # ── C. 物料/圆环主摄像头读帧与视觉检测 ──────────────────────────────────
             ret_block, frame_block = cam_block.read()
@@ -663,7 +837,7 @@ def main(argv: list[str] | None = None):
             elif args.flip_v:
                 frame_block = cv2.flip(frame_block, 0)
 
-            display_block = frame_block.copy()
+            display_block = frame_block.copy() if show_cameras else None
             blocks = []
             rings = []
 
@@ -681,10 +855,11 @@ def main(argv: list[str] | None = None):
                     max_rings=3,
                     digit_min_conf=args.digit_min_conf,
                 )
-                draw_rings(display_block, rings)
-                target_ids = [str(r.digit_id) if r.digit_id in (1, 2, 3) else "?" for r in rings]
-                ring_desc = f" [{', '.join(target_ids)}]" if target_ids else ""
-                status = f"Mode: RING (black){ring_desc} | Rings: {len(rings)}"
+                if show_cameras and display_block is not None:
+                    draw_rings(display_block, rings)
+                    target_ids = [str(r.digit_id) if r.digit_id in (1, 2, 3) else "?" for r in rings]
+                    ring_desc = f" [{', '.join(target_ids)}]" if target_ids else ""
+                    status = f"Mode: RING (black){ring_desc} | Rings: {len(rings)}"
             else:
                 # YOLO 彩色物块检测（若任务码已确认，传入颜色集合作为深蓝/天蓝强先验）
                 active_target_colors = (
@@ -696,31 +871,33 @@ def main(argv: list[str] | None = None):
                     target_colors=active_target_colors,
                 )
                 block_tracker.update(blocks, now=now)
-                draw_blocks(display_block, blocks)
-                status = f"Mode: BLOCK (YOLO) | Blocks: {len(blocks)}"
+                if show_cameras and display_block is not None:
+                    draw_blocks(display_block, blocks)
+                    status = f"Mode: BLOCK (YOLO) | Blocks: {len(blocks)}"
 
-            # 拼接底部状态栏（串口状态 + QR/广播/障碍物状态）
-            if sender and sender.link:
-                status += f" | Serial: {args.serial_port}"
-            elif not args.no_serial:
-                status += " | Serial: disconnected"
-            else:
-                status += " | Serial: off"
+            if show_cameras and display_block is not None:
+                # 拼接底部状态栏（串口状态 + QR/广播/障碍物状态）
+                if sender and sender.link:
+                    status += f" | Serial: {args.serial_port}"
+                elif not args.no_serial:
+                    status += " | Serial: disconnected"
+                else:
+                    status += " | Serial: off"
 
-            if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
-                status += f" | QR-Cam: OBSTACLE ({len(obstacles)})"
-            elif qr_active and not qr_confirmed:
-                status += f" | QR: scanning ({qr_match_count}/3)"
-            elif last_task_code.valid and now < qr_send_until:
-                remaining = qr_send_until - now
-                status += f" | TaskCode: broadcasting ({remaining:.1f}s left)"
-            elif last_task_code.valid:
-                status += f" | TaskCode: done ({last_task_code.raw})"
-            else:
-                status += " | QR: off"
+                if qr_active and _is_obstacle_mode(qr_cam_mode):
+                    status += f" | QR-Cam: {_qr_cam_mode_label(qr_cam_mode)} ({len(obstacles)})"
+                elif qr_active and not qr_confirmed:
+                    status += f" | QR: scanning ({qr_match_count}/3)"
+                elif last_task_code.valid and now < qr_send_until:
+                    remaining = qr_send_until - now
+                    status += f" | TaskCode: broadcasting ({remaining:.1f}s left)"
+                elif last_task_code.valid:
+                    status += f" | TaskCode: done ({last_task_code.raw})"
+                else:
+                    status += " | QR: off"
 
-            draw_status(display_block, status)
-            cv2.imshow(WIN_BLOCK, display_block)
+                draw_status(display_block, status)
+                cv2.imshow(WIN_BLOCK, display_block)
 
             # 刷新全屏任务与夹爪状态面板
             if task_display:
@@ -762,25 +939,36 @@ def main(argv: list[str] | None = None):
                             print(f"[Vision BLOCK] {len(blocks)} block(s): {', '.join(desc_list)}")
                         else:
                             print("[Vision BLOCK] 0 block(s): none")
-                # 若 QR 摄像头处于障碍物模式，同步上报分区 0x09 并打印障碍物详情
-                if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
-                    if sender and obs_zones:
+                # 若 QR 摄像头处于障碍物模式，同步将 R1~R13 映射为先行后列 0x09 上报并打印障碍物详情
+                if qr_active and _is_obstacle_mode(qr_cam_mode):
+                    active_zones = obs_profiles.get(qr_cam_mode, profile_1).zones
+                    if sender and active_zones:
                         for o in obstacles:
-                            if o.zone_id is not None and OBSTACLE_ZONE_MIN <= o.zone_id <= OBSTACLE_ZONE_MAX:
+                            if o.zone_id is not None and zone_id_to_grid(o.zone_id) is not None:
                                 sender.send_obstacle_zone(o.zone_id)
                     if obstacles:
-                        obs_desc = ", ".join(
-                            (f"[{o.zone_name or 'outside'}] " if obs_zones else "")
-                            + f"W={o.width} H={o.height} A={o.area:.0f} Base=({o.base_x},{o.base_y})"
-                            + (f" TD=({o.topdown_xy[0]:.0f},{o.topdown_xy[1]:.0f})" if o.topdown_xy else "")
-                            for o in obstacles
-                        )
-                        print(f"[Vision OBSTACLE] {len(obstacles)} obstacle(s): {obs_desc}")
+                        def _fmt_obs(o: ObstacleInfo) -> str:
+                            rc = zone_id_to_grid(o.zone_id) if o.zone_id is not None else None
+                            z_tag = (
+                                f"[{o.zone_name or 'outside'}"
+                                + (f" ({rc[0]},{rc[1]})" if rc is not None else "")
+                                + "] "
+                                if active_zones else ""
+                            )
+                            td_tag = f" TD=({o.topdown_xy[0]:.0f},{o.topdown_xy[1]:.0f})" if o.topdown_xy else ""
+                            return f"{z_tag}W={o.width} H={o.height} A={o.area:.0f} Base=({o.base_x},{o.base_y}){td_tag}"
+
+                        obs_desc = ", ".join(_fmt_obs(o) for o in obstacles)
+                        print(f"[Vision {_qr_cam_mode_label(qr_cam_mode)}] {len(obstacles)} obstacle(s): {obs_desc}")
                     else:
-                        print("[Vision OBSTACLE] 0 obstacle(s): none")
+                        print(f"[Vision {_qr_cam_mode_label(qr_cam_mode)}] 0 obstacle(s): none")
                 last_send_time = now
 
-            # ── F. 键盘交互调试快捷键处理 ──────────────────────────────────────────
+            # ── F. 键盘交互调试快捷键处理（仅 GUI 开启时调用 OpenCV waitKey；无头模式短休眠降 CPU） ──
+            if not has_gui:
+                time.sleep(0.005)
+                continue
+
             key = cv2.waitKey(1) & 0xFF
             if key == 27:          # ESC 退出主循环
                 break
@@ -789,15 +977,15 @@ def main(argv: list[str] | None = None):
                 if mode != MODE_BLOCK:
                     block_tracker.reset()
                 print(f"[key] Mode -> {'RING' if mode == MODE_RING else 'BLOCK'}")
-            elif key == ord("o"):  # 手动切换 QR 摄像头模式（QR / 障碍物）
-                qr_cam_mode = (
-                    QR_CAM_MODE_QR if qr_cam_mode == QR_CAM_MODE_OBSTACLE else QR_CAM_MODE_OBSTACLE
-                )
+            elif key == ord("o"):  # 手动循环切换 QR 摄像头模式（QR -> 启动区1障碍物 -> 启动区2障碍物 -> QR）
+                if qr_cam_mode == QR_CAM_MODE_QR:
+                    qr_cam_mode = QR_CAM_MODE_OBSTACLE_1
+                elif qr_cam_mode == QR_CAM_MODE_OBSTACLE_1:
+                    qr_cam_mode = QR_CAM_MODE_OBSTACLE_2
+                else:
+                    qr_cam_mode = QR_CAM_MODE_QR
                 obstacles = []
-                print(
-                    f"[key] QR Cam Mode -> "
-                    f"{'OBSTACLE' if qr_cam_mode == QR_CAM_MODE_OBSTACLE else 'QR'}"
-                )
+                print(f"[key] QR Cam Mode -> {_qr_cam_mode_label(qr_cam_mode)}")
             elif key == ord("r"):  # 手动触发二维码状态复位
                 print("[key] Manual QR reset triggered.")
                 trigger_qr_reset()
@@ -818,10 +1006,11 @@ def main(argv: list[str] | None = None):
                             print(f"  block [{b.color:9s}] conf={b.conf:.2f} {state:6s} center=({b.cx:4d},{b.cy:4d}) r={b.radius:3d}")
                     else:
                         print("  [Vision BLOCK] No blocks detected in current frame.")
-                if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
-                    if sender and obs_zones:
+                if qr_active and _is_obstacle_mode(qr_cam_mode):
+                    active_zones = obs_profiles.get(qr_cam_mode, profile_1).zones
+                    if sender and active_zones:
                         for o in obstacles:
-                            if o.zone_id is not None and OBSTACLE_ZONE_MIN <= o.zone_id <= OBSTACLE_ZONE_MAX:
+                            if o.zone_id is not None and zone_id_to_grid(o.zone_id) is not None:
                                 sender.send_obstacle_zone(o.zone_id)
                     if obstacles:
                         print(f"[Current Detections: {len(obstacles)} Obstacle(s)]")
@@ -860,6 +1049,12 @@ def main(argv: list[str] | None = None):
                     print(f"[Key] Display Fullscreen -> {task_display.fullscreen}")
     except KeyboardInterrupt:
         print("\nInterrupted by user (Ctrl+C).")
+    finally:
+        if prev_sigterm_handler is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm_handler)
+
+    if stop_requested:
+        print("\nReceived SIGTERM, shutting down gracefully...")
 
     # ── 9. 退出清理：关闭串口、停止摄像头线程并销毁所有 OpenCV 窗口 ────────────
     if sender:
@@ -869,5 +1064,6 @@ def main(argv: list[str] | None = None):
     if cam_qr and qr_active:
         cam_qr.stop()
     cam_block.stop()
-    cv2.destroyAllWindows()
+    if has_gui:
+        cv2.destroyAllWindows()
     print("Exited.")

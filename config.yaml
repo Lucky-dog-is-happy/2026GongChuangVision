@@ -22,8 +22,18 @@ serial:
 mode:
   initial_mode: "block"   # block (物料) 或 ring (黑环数字)
 
+# 双启动区障碍物标定与分区文件（对应 0x08 指令：1=启动区1，2=启动区2；可用 --calib/--zones 与 --calib-2/--zones-2 覆盖）
+start_zones:
+  zone1:
+    calib: "ipm_calibration1.json"
+    zones: "track_zones1.yaml"
+  zone2:
+    calib: "ipm_calibration2.json"
+    zones: "track_zones2.yaml"
+
 display:
-  no_display: true        # 默认关闭 HDMI 大屏状态 UI (WIN_DISPLAY)，保留双摄像头窗口与串口屏；传 --hdmi / --display 可开启
+  show_cameras: true      # 默认开启双摄像头 OpenCV 预览窗口 (WIN_QR / WIN_BLOCK)；无显示屏部署可传 --no-show-cameras / --no-preview 关闭
+  no_display: true        # 默认关闭 HDMI 大屏状态 UI (WIN_DISPLAY)，仅保留串口屏；传 --hdmi / --display 可开启
   no_fullscreen: false    # 开启大屏状态 UI 时，是否以 1280x720 窗口模式显示
 
 # 串口屏直连配置 (匹配 screen.HMI: page0 480x272, baud=115200, utf-8 字库)
