@@ -22,7 +22,7 @@ import numpy as np
 from .config import (
     COLOR_HSV, COLOR_NAME_TO_ID, RING_HSV, RING_BAND_INNER,
     BLUE_COMBINED_HSV, BLUE_BPI_THRESH, BLUE_BG_RATIO_THRESH, BLUE_MAX_GREEN_THRESH,
-    BLACK_VEHICLE_CUTOFF_Y, BLACK_CORE_V_MAX, BLACK_CORE_RATIO_MIN,
+    BLACK_VEHICLE_CUTOFF_Y, BLACK_CORE_V_MAX, BLACK_CORE_RATIO_MIN, BLACK_CORE_CHROMA_MAX,
     BLACK_MIN_ASPECT_RATIO, BLACK_MIN_FILL_RATIO, BLACK_MIN_SOLIDITY, BLACK_MIN_CIRC_APPROX,
     BlockInfo, RingInfo,
 )
@@ -219,14 +219,20 @@ def _filter_black_contours(
         if circ_approx < BLACK_MIN_CIRC_APPROX and solidity < BLACK_MIN_SOLIDITY:
             continue
 
-        # 核心区实心度校验（排除空心黑环与浅色底面）
+        # 核心区实心度与中性黑校验（排除空心黑环、浅色底面及暗光高饱和彩色物块）
         c_mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
         cv2.circle(c_mask, (int(cx), int(cy)), max(4, int(r * 0.5)), 255, -1)
         mean_v = cv2.mean(hsv[:, :, 2], mask=c_mask)[0]
         core_pixels = hsv[:, :, 2][c_mask > 0]
         core_black_ratio = float(np.mean(core_pixels <= 70))
+        core_s = hsv[:, :, 1][c_mask > 0].astype(np.float32)
+        mean_chroma = float(np.mean(core_pixels.astype(np.float32) * core_s / 255.0))
 
-        if core_black_ratio < BLACK_CORE_RATIO_MIN or mean_v > BLACK_CORE_V_MAX:
+        if (
+            core_black_ratio < BLACK_CORE_RATIO_MIN
+            or mean_v > BLACK_CORE_V_MAX
+            or mean_chroma > BLACK_CORE_CHROMA_MAX
+        ):
             continue
 
         accepted.append((cnt, cx, cy, r))

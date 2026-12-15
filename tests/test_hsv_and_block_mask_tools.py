@@ -136,6 +136,23 @@ class TestBlockMaskExtraction(unittest.TestCase):
         colors = {b.color for b in blocks}
         self.assertEqual(colors, {"red", "green", "blue", "black"})
 
+    def test_dark_green_block_near_greenish_mat_not_missed_or_misclassified_as_black(self):
+        frame = np.full((480, 640, 3), 210, dtype=np.uint8)
+        # Low-saturation greenish-gray background mat in top-right corner (H≈63, S≈65, V≈82)
+        cv2.fillPoly(frame, [np.array([[470, 0], [640, 0], [640, 145]])], (60, 82, 60))
+        # Dark shaded green cylindrical block touching the mat boundary (H≈65, S≈172, V≈52, chroma=35)
+        cv2.circle(frame, (540, 130), 65, (23, 52, 17), -1)
+        # Real neutral/tinted low-V black block (V≈37, S≈83, chroma=12 <= 22)
+        cv2.circle(frame, (200, 180), 45, (37, 25, 36), -1)
+
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        blocks = detect_blocks(hsv, frame=frame)
+        colors = sorted(b.color for b in blocks)
+        self.assertEqual(colors, ["black", "green"])
+        green_blk = next(b for b in blocks if b.color == "green")
+        self.assertAlmostEqual(green_blk.cx, 540, delta=4)
+        self.assertAlmostEqual(green_blk.cy, 130, delta=4)
+
 
 class TestBlockMaskViewerCli(unittest.TestCase):
     def test_cli_headless_saves_two_binary_masks(self):
