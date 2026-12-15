@@ -42,9 +42,8 @@ from upper_machine.obstacle import (
     load_zones_from_yaml,
 )
 from upper_machine.serial_comm import (
-    OBSTACLE_ZONE_MAX,
-    OBSTACLE_ZONE_MIN,
     SerialSender,
+    zone_id_to_grid,
 )
 from upper_machine.yaml_config import load_yaml_file
 
@@ -81,6 +80,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Path to YAML config file (default: config.yaml)")
     parser.add_argument("--calib", type=str, default=None,
                         help="Path to ipm_calibration.json (overrides config.yaml perspective)")
+    parser.add_argument("--start-zone", "--zone-slot", dest="start_zone", type=int, choices=(1, 2), default=None,
+                        help="Optional start zone slot (1 or 2) to auto-select ipm_calibration1/2.json and track_zones1/2.yaml")
     parser.add_argument("--camera", type=str, default=None,
                         help="Camera index or path (defaults to camera.qr_camera in config.yaml)")
     parser.add_argument("--video", type=str, default=None,
@@ -121,6 +122,11 @@ def build_parser() -> argparse.ArgumentParser:
 def _resolve_calib_path(args: argparse.Namespace, yaml_data: dict) -> Path | None:
     if args.calib:
         return Path(args.calib)
+    if getattr(args, "start_zone", None) in (1, 2):
+        for name in (f"ipm_calibration{args.start_zone}.json", f"ipm_calibration_{args.start_zone}.json"):
+            slot_ipm = ROOT_DIR / name
+            if slot_ipm.exists():
+                return slot_ipm
     default_ipm = ROOT_DIR / "ipm_calibration.json"
     if args.video and default_ipm.exists():
         return default_ipm
@@ -139,6 +145,11 @@ def _resolve_calib_path(args: argparse.Namespace, yaml_data: dict) -> Path | Non
 def _resolve_zones_path(args: argparse.Namespace) -> Path | None:
     if args.zones:
         return Path(args.zones)
+    if getattr(args, "start_zone", None) in (1, 2):
+        for name in (f"track_zones{args.start_zone}.yaml", f"track_zones_{args.start_zone}.yaml"):
+            slot_zones = ROOT_DIR / name
+            if slot_zones.exists():
+                return slot_zones
     if args.video:
         default_zones = ROOT_DIR / "track_zones.yaml"
         if default_zones.exists():
@@ -178,16 +189,18 @@ def _format_obstacle_summary(obs: list) -> str:
 
 
 def _emit_obstacle_zones(obs: list, sender: SerialSender | None) -> None:
-    """Send up to 2 detected obstacle zone IDs (0..15) via serial or print preview."""
-    zone_ids = [
-        o.zone_id for o in obs[:2]
-        if o.zone_id is not None and OBSTACLE_ZONE_MIN <= o.zone_id <= OBSTACLE_ZONE_MAX
+    """Send up to 2 detected obstacle (row, col) grid coords via 0x09 serial or print preview."""
+    valid_zones = [
+        (o.zone_id, zone_id_to_grid(o.zone_id))
+        for o in obs[:2]
+        if o.zone_id is not None and zone_id_to_grid(o.zone_id) is not None
     ]
     if sender is not None:
-        for zid in zone_ids:
+        for zid, _rc in valid_zones:
             sender.send_obstacle_zone(zid)
-    elif zone_ids:
-        print(f"[TX-Preview] ObstacleZones (0x09): {zone_ids}")
+    elif valid_zones:
+        preview = [f"R{zid}->({rc[0]},{rc[1]})" for zid, rc in valid_zones if rc is not None]
+        print(f"[TX-Preview] ObstacleZones (0x09): {preview}")
 
 
 def _build_side_by_side(upright: np.ndarray, td_vis: np.ndarray) -> np.ndarray:

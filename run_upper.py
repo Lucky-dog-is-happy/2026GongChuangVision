@@ -36,8 +36,8 @@
   # 5. 禁用 QR 摄像头（单目模式：仅运行物料/圆环摄像头 + 串口通信）：
   uv run python run_upper.py --no-qr
 
-  # 6. 自定义双摄像头设备与串口端口，并接入 IPM 标定与赛道分区：
-  uv run python run_upper.py --qr-camera 0 --block-camera /dev/video20 --serial-port /dev/ttyUSB0 --calib ipm_calibration.json --zones track_zones.yaml
+  # 6. 自定义双摄像头设备与串口端口，并接入双启动区 IPM 标定与赛道分区：
+  uv run python run_upper.py --qr-camera 0 --block-camera /dev/video20 --serial-port /dev/ttyUSB0 --calib ipm_calibration1.json --zones track_zones1.yaml --calib-2 ipm_calibration2.json --zones-2 track_zones2.yaml
 
   # 7. 列出当前系统所有可用串口并退出：
   uv run python run_upper.py --list-ports

@@ -154,13 +154,15 @@ uv run python run_upper.py --list-ports
    ```bash
    uv run python scripts/capture_photo.py --camera 2 --prefix digits
    ```
-6. **障碍物标定与分区验证工具链**：
+6. **双启动区障碍物标定与分区验证工具链**（启动交互询问 `1/2` 或传 `--start-zone {1,2}`）：
    ```bash
-   uv run python scripts/ipm_calibration.py --image raw_images/digits_10.jpeg --dst-mode diamond --out-size 1200x1000
-   uv run python scripts/polygon_zones.py --image ipm_bev_output/01_uploaded_media_11_1796544038967_bev.jpg --output track_zones.yaml
+   uv run python scripts/ipm_calibration.py --start-zone 1 --camera 4 --dst-mode diamond --out-size 1200x1000
+   uv run python scripts/polygon_zones.py --start-zone 1 --image ipm_bev_zone1.png
    uv run python scripts/obstacle_tuner.py --camera 4
-   uv run python scripts/detect_obstacle.py
+   uv run python scripts/detect_obstacle.py --start-zone 1
    ```
+7. **无显示屏主机部署与开机自启指南**：
+   - 完整部署流程参阅 [`docs/headless_deploy_guide.pdf`](docs/headless_deploy_guide.pdf)，服务模板位于 [`deploy/gongchuang-upper.service`](deploy/gongchuang-upper.service)。
 
 ---
 
@@ -179,6 +181,9 @@ uv run python run_upper.py --list-ports
 | `--send-interval` | `0.5` | float | 串口向 MCU 周期性上报数据的间隔时间（秒） |
 | `--qr-send-duration` | `5.0` | float | 二维码确认后广播任务码的持续秒数（0 代表仅单次立即发送） |
 | `--mode` | `block` | choice | 初始识别模式：`block`（物料色块）/ `ring`（黑环与数字） |
+| `--qr-cam-mode` | `qr` | choice | QR 摄像头初始模式：`qr`(0) / `obstacle`·`obstacle1`(1) / `obstacle2`(2) |
+| `--calib` / `--zones` | `ipm_calibration1.json` / `track_zones1.yaml` | str | 启动区 1 标定 JSON 与多边形分区 YAML（`0x08=1`） |
+| `--calib-2` / `--zones-2` | `ipm_calibration2.json` / `track_zones2.yaml` | str | 启动区 2 标定 JSON 与多边形分区 YAML（`0x08=2`） |
 | `--block-min-radius` | `20` | int | 物料色块最小半径（px） |
 | `--block-max-radius` | `150` | int | 物料色块最大半径（px） |
 | `--block-move-threshold` | `6.0` | float | 固定时间窗内判定物块位置变化的像素位移阈值（px） |
@@ -202,7 +207,7 @@ uv run python run_upper.py --list-ports
 
 ## 四、上下位机通信协议 (RDLC 概要)
 
-完整串口通信规范请详细参阅工程文档：[`docs/serial_protocol_upper_lower.md`](docs/serial_protocol_upper_lower.md)。
+完整串口通信规范请详细参阅工程文档：[`docs/serial_protocol_upper_lower.md`](docs/serial_protocol_upper_lower.md) 与 [`docs/serial_protocol_upper_lower.pdf`](docs/serial_protocol_upper_lower.pdf)。
 
 ### 1. 链路层帧格式 (RDLC)
 所有数据均以帧为单位传输，具备严格的头尾边界与 CRC-16/Modbus 校验：
@@ -226,8 +231,8 @@ HEAD(0xC0) | SRC(1B) | DST(1B) | LEN_LO(1B) | LEN_HI(1B) | PAYLOAD(0~128B) | CRC
 | `0x05` | **MSG_GRIPPER_COUNT** | 下位机 $\to$ 上位机 | **抓取与放置统计更新**：<br>`[0x05] [action(1B)]`<br>• `0x01` 抓取+1, `0x02` 抓取-1, `0x03` 放置+1, `0x04` 放置-1, `0x05` 清零<br>• `[0x05] [0x10] [pick(1B)] [place(1B)]` 绝对值精确同步 |
 | `0x06` | **MSG_QR_RESET** | 下位机 $\to$ 上位机 | **刷新/重新识别二维码**：<br>`[0x06] [0x01]`（清空本地与下位机 `0x07` 发来的任务码并重新开启二维码相机扫描） |
 | `0x07` | **MSG_TASK_RX** | 下位机 $\to$ 上位机 | **下位机上报二维码任务码**：<br>`[0x07] [UTF-8 string bytes...]`（如 `156+123+516+231` 或 12 位数字；优先级高于本地 QR，立即更新 UI，单次重启最多接受 5 次有效帧，可被 `0x06` 清空当前值） |
-| `0x08` | **MSG_QR_CAM_MODE_CMD** | 下位机 $\to$ 上位机 | **QR 摄像头模式切换**：<br>`[0x08] [mode(1B)]`（`0x00`=QR 识别，`0x01`=黑色障碍物识别） |
-| `0x09` | **MSG_OBSTACLE_ZONE** | 上位机 $\to$ 下位机 | **黑色障碍物地图分区上报**：<br>`[0x09] [zone_id(1B)]`（`0 ~ 15` 表示地图分区；协议已就绪，分区判断待实现故暂不发送） |
+| `0x08` | **MSG_QR_CAM_MODE_CMD** | 下位机 $\to$ 上位机 | **QR 摄像头模式切换**：<br>`[0x08] [mode(1B)]`（`0x00`=QR 识别，`0x01`=启动区 1 黑色障碍物，`0x02`=启动区 2 黑色障碍物） |
+| `0x09` | **MSG_OBSTACLE_ZONE** | 上位机 $\to$ 下位机 | **黑色障碍物 5×5 地图行列坐标上报**：<br>`[0x09] [row(1B)] [col(1B)]`（先行后列 `0 ~ 4`，由多边形分区 `R1 ~ R13` 按下位机 5×5 矩阵查表映射后上报） |
 
 ---
 
@@ -237,6 +242,6 @@ HEAD(0xC0) | SRC(1B) | DST(1B) | LEN_LO(1B) | LEN_HI(1B) | PAYLOAD(0~128B) | CRC
 
 - **`ESC`** 或 **`q`**：安全退出所有相机线程与程序；
 - **`m`**：在 **物块检测 (BLOCK)** 与 **黑环/数字检测 (RING)** 模式间手动来回切换；
-- **`o`**：在 **QR 二维码识别** 与 **黑色障碍物识别** 模式间手动切换 `qr-camera`；
+- **`o`**：循环切换 `qr-camera` 工作模式（**QR 二维码识别 $\to$ 启动区 1 障碍物 $\to$ 启动区 2 障碍物 $\to$ QR**）；
 - **`p`**：在终端打印当前帧检测到的目标详细数据（坐标、半径、置信度与数字编号）；
 - **`r`**：手动重置二维码识别状态，重新唤起二维码扫描相机与待识别大屏卡片。

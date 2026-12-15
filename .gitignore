@@ -17,6 +17,7 @@ env/
 *.pdf
 !docs/scripts_guide.pdf
 !docs/headless_deploy_guide.pdf
+!docs/serial_protocol_upper_lower.pdf
 *.doc
 *.tft
 

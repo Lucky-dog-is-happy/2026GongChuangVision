@@ -368,13 +368,59 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Path to the warped perspective image")
     parser.add_argument("--image", type=str, default=None,
                         help="Path to the warped perspective image")
+    parser.add_argument("--start-zone", "--zone-slot", dest="start_zone", type=int, choices=(1, 2), default=None,
+                        help="Start zone slot (1 or 2); maps default output to track_zones1.yaml / track_zones2.yaml")
     parser.add_argument("--output", type=str, default=None,
-                        help="Output YAML path (default <image_stem>_zones.yaml)")
+                        help="Output YAML path (default prompts for start zone 1/2 -> track_zones1/2.yaml)")
     return parser
+
+
+def prompt_start_zone(default_zone: int = 1) -> int:
+    """启动时在终端询问当前划区所属的启动区（1 或 2）。"""
+    while True:
+        try:
+            raw = input(
+                f"请选择要绘制的启动区 [1=启动区1 (track_zones1.yaml), "
+                f"2=启动区2 (track_zones2.yaml)] (默认 {default_zone}): "
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            return default_zone
+        if not raw:
+            return default_zone
+        if raw in ("1", "2"):
+            return int(raw)
+        print("输入无效，请输入 1 或 2。")
+
+
+def resolve_zone_output_path(
+    args: argparse.Namespace,
+    img_path: Path | None = None,
+    *,
+    interactive: bool | None = None,
+) -> tuple[int | None, Path | None]:
+    """根据 CLI 参数或交互式询问确定启动区编号及默认分区 YAML 输出路径。"""
+    if interactive is None:
+        interactive = bool(sys.stdin is not None and sys.stdin.isatty())
+
+    zone_slot: int | None = getattr(args, "start_zone", None)
+    if zone_slot is None and args.output is None and interactive:
+        zone_slot = prompt_start_zone(default_zone=1)
+
+    if args.output is not None:
+        return zone_slot, Path(args.output)
+    if zone_slot in (1, 2):
+        return zone_slot, Path(f"track_zones{zone_slot}.yaml")
+    if img_path is not None:
+        return zone_slot, img_path.with_name(f"{img_path.stem}_zones.yaml")
+    return zone_slot, None
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    zone_slot, yaml_path = resolve_zone_output_path(args, img_path=None)
+    if zone_slot in (1, 2) and yaml_path is not None:
+        print(f"[StartZone {zone_slot}] 默认分区保存路径: {yaml_path}")
+
     image_arg = args.image or args.positional_image
     if image_arg:
         img_path = Path(image_arg)
@@ -391,7 +437,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     img_h, img_w = img.shape[:2]
-    yaml_path = Path(args.output) if args.output else img_path.with_name(f"{img_path.stem}_zones.yaml")
+    if yaml_path is None:
+        yaml_path = img_path.with_name(f"{img_path.stem}_zones.yaml")
 
     zones: list[PolygonZone] = []
     current_pts: list[tuple[int, int]] = []
@@ -399,8 +446,8 @@ def main(argv: list[str] | None = None) -> int:
         "hover": None,
         "hitboxes": {},
         "pending_action": None,
-        "toast": "",
-        "toast_until": 0.0,
+        "toast": f"StartZone {zone_slot} -> {yaml_path.name}" if zone_slot in (1, 2) else "",
+        "toast_until": time.time() + 2.5 if zone_slot in (1, 2) else 0.0,
     }
 
     def _finish_current_polygon() -> None:

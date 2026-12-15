@@ -816,8 +816,21 @@ def run_interactive(args: argparse.Namespace) -> int:
     cv2.namedWindow(WINDOW_TITLE, cv2.WINDOW_NORMAL)
     cv2.setMouseCallback(WINDOW_TITLE, on_mouse)
 
-    save_calib_path = Path(args.save_calib)
-    save_img_path = Path(args.save_image) if args.save_image else default_bev_path
+    save_calib_path = Path(args._resolved_save_calib)
+    if args.save_image:
+        save_img_path = Path(args.save_image)
+    elif args._resolved_save_image is not None:
+        save_img_path = Path(args._resolved_save_image)
+    else:
+        save_img_path = default_bev_path
+
+    if args._resolved_zone_slot in (1, 2):
+        print(
+            f"[StartZone {args._resolved_zone_slot}] 保存目标: "
+            f"标定={save_calib_path} | 俯视图={save_img_path}"
+        )
+        state["toast"] = f"启动区 {args._resolved_zone_slot} -> {save_calib_path.name}"
+        state["toast_until"] = time.time() + 2.5
 
     try:
         while True:
@@ -919,7 +932,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Initialize interactive points with averaged (4,5,6,10,11) default calibration")
     parser.add_argument("--no-grid", action="store_true", help="Disable BEV grid overlay")
     parser.add_argument("--calib", type=str, default=None, help="Load existing calibration JSON")
-    parser.add_argument("--save-calib", type=str, default="ipm_calibration.json", help="Save calibration JSON path")
+    parser.add_argument("--start-zone", "--zone-slot", dest="start_zone", type=int, choices=(1, 2), default=None,
+                        help="Start zone slot (1 or 2); maps default output to ipm_calibration1.json / ipm_calibration2.json")
+    parser.add_argument("--save-calib", type=str, default=None,
+                        help="Save calibration JSON path (default prompts for start zone 1/2 -> ipm_calibration1/2.json)")
     parser.add_argument("--save-image", type=str, default=None, help="Save BEV image path on 's'")
 
     parser.add_argument("--batch", nargs="+", default=None, help="Batch input image paths or globs")
@@ -930,6 +946,58 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--save-compare", action="store_true",
                         help="Batch mode: also save side-by-side comparison images into <output-dir>/compare")
     return parser
+
+
+def prompt_start_zone(default_zone: int = 1) -> int:
+    """启动时在终端询问当前标定所属的启动区（1 或 2）。"""
+    while True:
+        try:
+            raw = input(
+                f"请选择要标定的启动区 [1=启动区1 (ipm_calibration1.json), "
+                f"2=启动区2 (ipm_calibration2.json)] (默认 {default_zone}): "
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            return default_zone
+        if not raw:
+            return default_zone
+        if raw in ("1", "2"):
+            return int(raw)
+        print("输入无效，请输入 1 或 2。")
+
+
+def resolve_start_zone_outputs(
+    args: argparse.Namespace,
+    *,
+    interactive: bool | None = None,
+) -> tuple[int | None, Path, Path | None]:
+    """根据 CLI 参数或交互式询问解析启动区编号及对应的默认标定/BEV 保存路径。"""
+    if interactive is None:
+        interactive = bool(sys.stdin is not None and sys.stdin.isatty())
+
+    zone_slot: int | None = getattr(args, "start_zone", None)
+    if zone_slot is None and args.save_calib is None and interactive:
+        zone_slot = prompt_start_zone(default_zone=1)
+
+    if args.save_calib is not None:
+        save_calib = Path(args.save_calib)
+    elif zone_slot in (1, 2):
+        save_calib = Path(f"ipm_calibration{zone_slot}.json")
+    else:
+        save_calib = Path("ipm_calibration.json")
+
+    if args.save_image is not None:
+        save_image: Path | None = Path(args.save_image)
+    elif zone_slot in (1, 2):
+        src_hint = args.image or args.video
+        if src_hint:
+            p = Path(src_hint)
+            save_image = p.with_name(f"{p.stem}_zone{zone_slot}_bev.png")
+        else:
+            save_image = Path(f"ipm_bev_zone{zone_slot}.png")
+    else:
+        save_image = None
+
+    return zone_slot, save_calib, save_image
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -957,6 +1025,10 @@ def main(argv: list[str] | None = None) -> int:
             save_compare=args.save_compare,
         )
 
+    zone_slot, save_calib_path, save_image_path = resolve_start_zone_outputs(args)
+    args._resolved_zone_slot = zone_slot
+    args._resolved_save_calib = str(save_calib_path)
+    args._resolved_save_image = str(save_image_path) if save_image_path is not None else None
     return run_interactive(args)
 
 

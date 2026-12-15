@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -14,9 +15,11 @@ sys.path.insert(0, ROOT_DIR)
 sys.path.insert(0, os.path.join(ROOT_DIR, "scripts"))
 
 from polygon_zones import (
+    build_parser as poly_build_parser,
     build_polygon_zone,
     ensure_yaml_extension,
     render_polygon_editor,
+    resolve_zone_output_path,
     save_zones_yaml,
     serialize_zones_yaml,
 )
@@ -60,6 +63,29 @@ class TestPolygonZones(unittest.TestCase):
         self.assertGreater(canvas.shape[0], 480)
         for key in ("finish", "rename", "clear", "delete", "save", "save_as"):
             self.assertIn(key, hitboxes)
+
+    def test_start_zone_prompt_and_output_path_resolution(self):
+        parser = poly_build_parser()
+        with patch("builtins.input", side_effect=["x", "2"]):
+            slot, out_path = resolve_zone_output_path(parser.parse_args([]), interactive=True)
+        self.assertEqual(slot, 2)
+        self.assertEqual(out_path, Path("track_zones2.yaml"))
+
+        with patch("builtins.input", side_effect=AssertionError("should not prompt")):
+            slot1, out1 = resolve_zone_output_path(
+                parser.parse_args(["--start-zone", "1"]),
+                interactive=True,
+            )
+        self.assertEqual(slot1, 1)
+        self.assertEqual(out1, Path("track_zones1.yaml"))
+
+        with patch("builtins.input", side_effect=AssertionError("should not prompt")):
+            slot_o, out_o = resolve_zone_output_path(
+                parser.parse_args(["--output", "custom.yaml"]),
+                interactive=True,
+            )
+        self.assertIsNone(slot_o)
+        self.assertEqual(out_o, Path("custom.yaml"))
 
 
 if __name__ == "__main__":

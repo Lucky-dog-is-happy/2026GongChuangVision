@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -16,10 +17,12 @@ sys.path.insert(0, os.path.join(ROOT_DIR, "scripts"))
 
 from ipm_calibration import (
     build_dst_quad,
+    build_parser as ipm_build_parser,
     detect_calibration_square_quad,
     load_calibration_json,
     order_quad_points,
     render_calibration_view,
+    resolve_start_zone_outputs,
     run_batch_bev,
     save_calibration_json,
     warp_to_bev,
@@ -99,6 +102,35 @@ class TestIPMCalibration(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue((out_dir / "01_sample_bev.jpg").exists())
             self.assertTrue((out_dir / "compare" / "01_sample_compare.jpg").exists())
+
+    def test_start_zone_prompt_and_cli_output_paths(self):
+        parser = ipm_build_parser()
+        # Interactive prompt selects start zone 2 -> ipm_calibration2.json & ipm_bev_zone2.png
+        with patch("builtins.input", side_effect=["9", "2"]):
+            slot, calib_p, img_p = resolve_start_zone_outputs(parser.parse_args([]), interactive=True)
+        self.assertEqual(slot, 2)
+        self.assertEqual(calib_p, Path("ipm_calibration2.json"))
+        self.assertEqual(img_p, Path("ipm_bev_zone2.png"))
+
+        # Explicit --start-zone skips prompt
+        with patch("builtins.input", side_effect=AssertionError("should not prompt")):
+            slot1, calib1, img1 = resolve_start_zone_outputs(
+                parser.parse_args(["--start-zone", "1", "--image", "cam1.jpg"]),
+                interactive=True,
+            )
+        self.assertEqual(slot1, 1)
+        self.assertEqual(calib1, Path("ipm_calibration1.json"))
+        self.assertEqual(img1, Path("cam1_zone1_bev.png"))
+
+        # Explicit --save-calib overrides slot default without prompting
+        with patch("builtins.input", side_effect=AssertionError("should not prompt")):
+            slot_none, calib_custom, img_none = resolve_start_zone_outputs(
+                parser.parse_args(["--save-calib", "custom.json"]),
+                interactive=True,
+            )
+        self.assertIsNone(slot_none)
+        self.assertEqual(calib_custom, Path("custom.json"))
+        self.assertIsNone(img_none)
 
 
 if __name__ == "__main__":
