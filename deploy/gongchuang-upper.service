@@ -6,14 +6,14 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-# 默认假定仓库位于 ~/Projects/GongChuang；如部署路径不同，请修改 WorkingDirectory 与 ExecStart
-WorkingDirectory=%h/Projects/GongChuang
+# 默认假定仓库位于 ~/RCS_Robot/gcs；如部署路径不同，请修改 WorkingDirectory 与 ExecStart
+WorkingDirectory=%h/RCS_Robot/gcs
 # 关闭 Python 输出缓冲，保证 journalctl --user -u gongchuang-upper -f 实时输出日志
 Environment=PYTHONUNBUFFERED=1
 # 无显示屏部署显式传入 --no-show-cameras（关闭全部桌面窗口，仅保留双摄识别、下位机串口与串口屏）
 # 如需手动指定双启动区标定与分区，可追加: --calib ipm_calibration1.json --zones track_zones1.yaml --calib-2 ipm_calibration2.json --zones-2 track_zones2.yaml
 # （若已在 config.yaml 的 start_zones 中配置且文件位于工作目录，可省略上述参数自动加载）
-ExecStart=%h/Projects/GongChuang/.venv/bin/python %h/Projects/GongChuang/run_upper.py --no-show-cameras
+ExecStart=%h/RCS_Robot/gcs/.venv/bin/python %h/RCS_Robot/gcs/run_upper.py --no-show-cameras
 
 # 上电初期摄像头或串口可能尚未就绪，退出后每 3 秒自动重连启动
 Restart=on-failure
