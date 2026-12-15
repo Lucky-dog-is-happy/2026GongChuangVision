@@ -16,6 +16,7 @@ env/
 *.tar.*
 *.pdf
 !docs/scripts_guide.pdf
+!docs/headless_deploy_guide.pdf
 *.doc
 *.tft
 

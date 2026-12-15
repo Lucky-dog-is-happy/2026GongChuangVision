@@ -70,16 +70,19 @@ uv sync
 
 ### 1. 常用模式快速指令
 
-#### 场景 A：默认标准实机启动（比赛/全功能联调）
-启用双摄像头（QR码扫描 `4` + `/dev/video0` 物料相机，**默认显示双摄像头预览画面**）、下位机串口通信（`/dev/ttyS1` 115200）以及**淘晶驰串口屏显示（`/dev/ttyS3` 115200）**，**HDMI 全屏任务状态 UI 看板默认关闭**：
+#### 场景 A：默认标准实机启动（比赛/桌面调试）
+启用双摄像头（QR码扫描 `4` + `/dev/video0` 物料相机，**默认开启双摄像头预览画面**）、下位机串口通信（`/dev/ttyS1` 115200）以及**淘晶驰串口屏显示（`/dev/ttyS3` 115200）**，**HDMI 全屏任务状态 UI 看板默认关闭**：
 ```bash
 uv run python run_upper.py
 ```
 
-#### 场景 B：开启 HDMI 全屏状态 UI 看板（外接大屏调试）
-若需要额外在 HDMI 显示器上弹出全屏任务码与抓取/放置状态看板（`Task & Gripper Status Monitor`），可传入 `--hdmi`（或 `--display`）：
+#### 场景 B：无显示屏无头运行 / 开启 HDMI 状态 UI 看板
+若部署在无显示屏主机上，可传入 `--no-show-cameras`（或 `--no-preview`）关闭双摄像头预览窗口；若需要额外弹出全屏任务码与抓取/放置状态看板（`Task & Gripper Status Monitor`），可传入 `--hdmi`（或 `--display`）：
 ```bash
-# 开启完整 HDMI 状态看板 UI（全屏）
+# 无显示屏主机无头后台运行（关闭所有桌面 GUI 窗口，仅保留识别、下位机串口与串口屏）
+uv run python run_upper.py --no-show-cameras
+
+# 开启完整 HDMI 状态看板 UI（全屏，同时保留双摄像头预览）
 uv run python run_upper.py --hdmi
 
 # 开启 HDMI 状态看板 UI，但改为 1280×720 窗口化
@@ -95,7 +98,7 @@ uv run python run_upper.py --no-qr
 #### 场景 D：纯黑环与数字识别测试（自适应小半径 r>=60）
 强制初始处于圆环识别模式，自动检测最多 3 个黑环并定向识别内部数字 1、2、3：
 ```bash
-# 桌面单目免串口快速验证（开启 HDMI 预览）
+# 桌面单目免串口快速验证（开启 HDMI 看板）
 uv run python run_upper.py --mode ring --no-qr --no-serial --no-screen --hdmi --block-camera 0
 
 # 实机全功能黑环测试
@@ -186,6 +189,8 @@ uv run python run_upper.py --list-ports
 | `--ring-param2` | `0.62` | float | 霍夫圆变换圆度/完美度阈值（HOUGH_GRADIENT_ALT，0.0~1.0） |
 | `--digit-min-conf` | `0.55` | float | 环内数字识别置信度底线门槛（低于该值不作为有效环目标上报） |
 | `--flip-h` / `--flip-v` | `False` | bool | 水平或垂直翻转物料摄像头画面 |
+| `--show-cameras` / `--preview` | `True` | bool | 开启双摄像头 OpenCV 预览窗口（默认开启） |
+| `--no-show-cameras` / `--no-preview` | `False` | bool | 关闭双摄像头 OpenCV 预览窗口（无显示屏部署推荐） |
 | `--hdmi` / `--display` | `False` | bool | 开启 HDMI 全屏任务码与机械臂抓取/放置状态看板 UI（默认关闭） |
 | `--no-display` / `--no-hdmi` | `True` | bool | 关闭 HDMI 状态看板 UI（默认状态，仅保留双摄像头画面与串口屏） |
 | `--no-fullscreen` | `False` | bool | 开启 `--hdmi` 时，将监控屏以 1280×720 窗口化模式运行 |

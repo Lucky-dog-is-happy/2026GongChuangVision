@@ -43,7 +43,10 @@
 # 1. 标准实机启动（自动读取 config.yaml，默认显示双摄像头画面与串口屏，关闭 HDMI 状态看板 UI）
 uv run python run_upper.py
 
-# 2. 开启 HDMI 全屏任务状态看板 UI
+# 2. 无显示屏主机无头运行（关闭双摄像头预览窗口与 HDMI UI，仅保留识别、串口与串口屏）
+uv run python run_upper.py --no-show-cameras
+
+# 3. 开启 HDMI 全屏任务状态看板 UI
 uv run python run_upper.py --hdmi
 
 # 3. 启用 IPM 标定与赛道分区，支持 0x08 切换至障碍物模式后上报 0x09 分区编号
@@ -74,6 +77,7 @@ uv run python run_upper.py --list-ports
 | `--block-move-threshold` / `--block-move-window` | 物块位置变化检测位移阈值（默认 `6.0 px`）与固定时间窗（默认 `0.5 s`） |
 | `--qr-cam-mode {qr,obstacle}` | QR 摄像头初始模式（可被下位机 `0x08` 帧覆盖） |
 | `--calib <json>` / `--zones <yaml>` | 障碍物俯视单应性标定文件与多边形分区文件 |
+| `--show-cameras` / `--preview` / `--no-show-cameras` / `--no-preview` | 开启或关闭双摄像头 OpenCV 预览窗口（默认开启；无显示屏主机可传 `--no-show-cameras` 关闭） |
 | `--hdmi` / `--display` / `--no-display` / `--no-hdmi` | 开启或关闭 HDMI 任务状态看板 UI（默认关闭，仅保留双摄像头画面与串口屏） |
 | `--no-fullscreen` | 开启 `--hdmi` 时将状态监视窗口改为 1280×720 窗口模式 |
 

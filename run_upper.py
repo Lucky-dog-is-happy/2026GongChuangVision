@@ -11,7 +11,7 @@
   - 物料/圆环摄像头:  /dev/video0
   - 通信串口设备:     /dev/ttyS1 (波特率 115200)
   - 串口屏显示:       默认开启（淘晶驰 USART HMI，/dev/ttyS3 @ 115200）
-  - 摄像头预览窗:     默认开启（显示 QR/障碍物 与 物料/圆环 双摄像头画面）
+  - 摄像头预览窗:     默认开启（显示双摄像头画面；无显示屏主机可传入 --no-show-cameras 或 --no-preview 关闭）
   - HDMI 状态 UI:     默认关闭（不弹出全屏任务码看板；传入 --hdmi 或 --display 可开启）
   - 圆环检测类型:     仅检测黑色圆环并识别环内数字 1/2/3
   - 任务码广播时长:   二维码确认后持续广播 5.0 秒（间隔 0.1 秒）
@@ -20,10 +20,13 @@
   # 1. 最简默认启动（默认开启双摄像头画面 + 串口屏，关闭 HDMI 状态看板 UI）：
   uv run python run_upper.py
 
-  # 2. 开启 HDMI 全屏任务状态看板 UI（同时保留双摄像头预览窗口）：
+  # 2. 无显示屏主机 / 无头后台模式（关闭双摄像头预览与 HDMI UI，仅保留识别、串口与串口屏）：
+  uv run python run_upper.py --no-show-cameras
+
+  # 3. 开启 HDMI 全屏任务状态看板 UI（同时保留双摄像头预览窗口）：
   uv run python run_upper.py --hdmi
 
-  # 3. 开启 HDMI 状态看板 UI，但改为 1280x720 窗口模式：
+  # 4. 开启 HDMI 状态看板 UI，但改为 1280x720 窗口模式：
   uv run python run_upper.py --hdmi --no-fullscreen
 
   # 4. 禁用串口屏（或指定串口屏设备与波特率）：
@@ -39,7 +42,7 @@
   # 7. 列出当前系统所有可用串口并退出：
   uv run python run_upper.py --list-ports
 
-  # 8. 纯本地视觉联调（不打开通信串口，开启 HDMI 预览窗口）：
+  # 8. 纯本地视觉联调（不打开通信串口，开启双摄像头预览与 HDMI 预览窗口）：
   uv run python run_upper.py --no-serial --hdmi
 """
 

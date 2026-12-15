@@ -1,0 +1,24 @@
+[Unit]
+Description=GongChuang Upper Machine Vision Service (Headless)
+# 用户级 systemd 服务：在对应用户的 systemd 会话启动后自动拉起
+# 无显示屏主机配合 `sudo loginctl enable-linger <用户名>` 可在开机后无需手动登录自动启动
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# 默认假定仓库位于 ~/Projects/GongChuang；如部署路径不同，请修改 WorkingDirectory 与 ExecStart
+WorkingDirectory=%h/Projects/GongChuang
+# 关闭 Python 输出缓冲，保证 journalctl --user -u gongchuang-upper -f 实时输出日志
+Environment=PYTHONUNBUFFERED=1
+# 无显示屏部署显式传入 --no-show-cameras（关闭全部桌面窗口，仅保留双摄识别、下位机串口与串口屏）
+# 如需启用障碍物 IPM 标定与赛道分区，可在末尾追加: --calib ipm_calibration.json --zones track_zones.yaml
+ExecStart=%h/Projects/GongChuang/.venv/bin/python %h/Projects/GongChuang/run_upper.py --no-show-cameras
+
+# 上电初期摄像头或串口可能尚未就绪，退出后每 3 秒自动重连启动
+Restart=on-failure
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=5
+
+[Install]
+WantedBy=default.target

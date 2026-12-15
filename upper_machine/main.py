@@ -40,7 +40,9 @@ QR 摄像头扩展模式（MSG_QR_CAM_MODE_CMD = 0x08）
 import argparse
 import os
 from pathlib import Path
+import signal
 import sys
+import threading
 import time
 
 os.environ["QT_QPA_PLATFORM"] = "xcb"
@@ -137,6 +139,7 @@ def _yaml_defaults(cfg: dict) -> dict:
         "qr_send_duration": ser.get("qr_send_duration"),
         "mode": mode_sec.get("initial_mode"),
         "qr_cam_mode": mode_sec.get("initial_qr_cam_mode"),
+        "show_cameras": disp.get("show_cameras"),
         "no_display": disp.get("no_display"),
         "no_fullscreen": disp.get("no_fullscreen"),
         "screen_port": screen_sec.get("port"),
@@ -243,7 +246,11 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
     parser.add_argument("--flip-v", action="store_true",
                         help="Vertically flip camera frame (for inverted mounting)")
 
-    # ── HDMI 大屏状态面板开关（默认关闭，保留双摄像头窗口与串口屏） ──
+    # ── 摄像头预览窗与 HDMI 大屏状态面板开关（默认开启双摄预览、关闭 HDMI 看板；无屏可传 --no-show-cameras） ──
+    parser.add_argument("--show-cameras", "--preview", dest="show_cameras", action="store_true",
+                        help="Show OpenCV preview windows for QR/obstacle and block/ring cameras (enabled by default)")
+    parser.add_argument("--no-show-cameras", "--no-preview", dest="show_cameras", action="store_false",
+                        help="Disable OpenCV camera preview windows (for headless deployment)")
     parser.add_argument("--hdmi", "--display", dest="no_display", action="store_false",
                         help="Enable HDMI full-screen Task & Gripper Status Monitor (disabled by default)")
     parser.add_argument("--no-display", "--no-hdmi", dest="no_display", action="store_true",
@@ -258,7 +265,7 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
                         help="Serial screen baudrate (default 115200)")
     parser.add_argument("--no-screen", action="store_true",
                         help="Disable direct serial screen output")
-    parser.set_defaults(no_display=True)
+    parser.set_defaults(no_display=True, show_cameras=True)
     if yaml_cfg:
         defaults = _yaml_defaults(yaml_cfg)
         if "qr_camera" in defaults:
@@ -385,14 +392,19 @@ def main(argv: list[str] | None = None):
         load_zones_from_yaml(zones_file, (td_w, td_h)) if (zones_file is not None and zones_file.exists()) else []
     )
 
-    # ── 7. 创建双摄像头 OpenCV 预览窗口、可选 HDMI 状态看板及淘晶驰串口屏 ──────
+    # ── 7. 创建可选摄像头预览窗口、可选 HDMI 状态看板及淘晶驰串口屏 ─────────
     WIN_QR = "QR / Obstacle Camera (ESC=quit, o=qr/obs, m=block/ring)"
     WIN_BLOCK = "Block/Ring Camera (ESC=quit, m=toggle mode, p=print)"
     WIN_DISPLAY = "Task & Gripper Status Monitor"
 
-    if qr_active:
-        cv2.namedWindow(WIN_QR)
-    cv2.namedWindow(WIN_BLOCK)
+    show_cameras = bool(args.show_cameras)
+    if show_cameras:
+        if qr_active:
+            cv2.namedWindow(WIN_QR)
+        cv2.namedWindow(WIN_BLOCK)
+        print("Camera Preview Windows: ENABLED (default; pass --no-show-cameras or --no-preview to disable)")
+    else:
+        print("Camera Preview Windows: DISABLED (--no-show-cameras)")
 
     task_display: TaskDisplay | None = None
     if not args.no_display:
@@ -407,6 +419,8 @@ def main(argv: list[str] | None = None):
         print(f"Status Display (HDMI UI): ENABLED ({'FULLSCREEN' if not args.no_fullscreen else 'WINDOWED'})")
     else:
         print("Status Display (HDMI UI): DISABLED (default; pass --hdmi or --display to enable)")
+
+    has_gui = show_cameras or (task_display is not None)
 
     screen_display: ScreenSerialDisplay | None = None
     if not args.no_screen and args.screen_port:
@@ -469,7 +483,8 @@ def main(argv: list[str] | None = None):
             print("[QR Reset] Cleared task code state (QR camera is disabled via --no-qr).")
             return
         if not qr_active:
-            cv2.namedWindow(WIN_QR)
+            if show_cameras:
+                cv2.namedWindow(WIN_QR)
             qr_active = cam_qr.start()
             if qr_active:
                 print(f"[QR Reset] QR camera re-activated and state cleared.")
@@ -478,16 +493,30 @@ def main(argv: list[str] | None = None):
         else:
             print("[QR Reset] State cleared (QR camera was already scanning).")
 
+    stop_requested = False
+    prev_sigterm_handler = None
+    if threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(_signum, _frame):
+            nonlocal stop_requested
+            stop_requested = True
+
+        prev_sigterm_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    hints = (
+        "ESC=quit  m=toggle mode  o=toggle qr/obstacle  p=print detections  r=reset QR"
+        if has_gui
+        else "Headless mode (Ctrl+C or SIGTERM to quit)"
+    )
     print(f"Running. Initial mode={'RING' if mode == MODE_RING else 'BLOCK'}, "
           f"qr-cam={'OBSTACLE' if qr_cam_mode == QR_CAM_MODE_OBSTACLE else 'QR'}. "
           f"QR broadcast={args.qr_send_duration}s @ every {args.qr_send_interval}s.\n"
-          "ESC=quit  m=toggle mode  o=toggle qr/obstacle  p=print detections  r=reset QR")
+          f"{hints}", flush=True)
 
     # ════════════════════════════════════════════════════════════════════════
     #  主视觉循环 (MAIN LOOP)
     # ════════════════════════════════════════════════════════════════════════
     try:
-        while True:
+        while not stop_requested:
             now = time.time()
 
             # ── A. 非阻塞轮询下位机串口指令（模式切换、复位、任务码下发、夹爪统计） ──
@@ -570,16 +599,17 @@ def main(argv: list[str] | None = None):
                             frame_qr, obs_cfg, obs_homography,
                             zones=obs_zones, max_obstacles=2 if obs_zones else None,
                         )
-                        draw_obstacles(display_qr, obstacles)
-                        zone_summary = (
-                            " | ".join(f"#{i}:{o.zone_name or 'outside'}" for i, o in enumerate(obstacles, 1))
-                            if obs_zones and obstacles else f"Found: {len(obstacles)}"
-                        )
-                        draw_status(display_qr, f"QR-Cam: OBSTACLE | {zone_summary}")
+                        if show_cameras:
+                            draw_obstacles(display_qr, obstacles)
+                            zone_summary = (
+                                " | ".join(f"#{i}:{o.zone_name or 'outside'}" for i, o in enumerate(obstacles, 1))
+                                if obs_zones and obstacles else f"Found: {len(obstacles)}"
+                            )
+                            draw_status(display_qr, f"QR-Cam: OBSTACLE | {zone_summary}")
                     else:
                         # 二维码识别模式：未确认且未被下位机 0x07 锁定时执行连续 3 帧一致防抖检测
                         obstacles = []
-                        display_qr = frame_qr.copy()
+                        display_qr = frame_qr.copy() if show_cameras else None
                         if not qr_confirmed and not rx_task_limiter.active:
                             results, points = qr_detector.detectAndDecode(frame_qr)
                             if results:
@@ -603,17 +633,20 @@ def main(argv: list[str] | None = None):
                                             qr_send_until = now + args.qr_send_duration
                                             task_code_sent = True
                                             qr_confirmed = True
-                                            # 保持 QR 摄像头常开常显，仅停止继续解码
+                                            # 保持 QR 摄像头常开，仅停止继续解码
                                             break
 
-                                    pts = pt.astype(int).reshape((-1, 1, 2))
-                                    cv2.polylines(display_qr, [pts], True, (0, 255, 0), 2)
-                                    cx, cy = pts[:, 0, :].mean(axis=0).astype(int)
-                                    cv2.putText(display_qr, f"QR: {text}", (cx, cy - 10),
-                                                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                                    if show_cameras and display_qr is not None:
+                                        pts = pt.astype(int).reshape((-1, 1, 2))
+                                        cv2.polylines(display_qr, [pts], True, (0, 255, 0), 2)
+                                        cx, cy = pts[:, 0, :].mean(axis=0).astype(int)
+                                        cv2.putText(display_qr, f"QR: {text}", (cx, cy - 10),
+                                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
 
-                        draw_task_code(display_qr, last_task_code)
-                    cv2.imshow(WIN_QR, display_qr)
+                        if show_cameras and display_qr is not None:
+                            draw_task_code(display_qr, last_task_code)
+                    if show_cameras and display_qr is not None:
+                        cv2.imshow(WIN_QR, display_qr)
 
             # ── C. 物料/圆环主摄像头读帧与视觉检测 ──────────────────────────────────
             ret_block, frame_block = cam_block.read()
@@ -635,7 +668,7 @@ def main(argv: list[str] | None = None):
                 frame_block = cv2.flip(frame_block, 0)
 
             hsv = cv2.cvtColor(frame_block, cv2.COLOR_BGR2HSV)
-            display_block = frame_block.copy()
+            display_block = frame_block.copy() if show_cameras else None
             blocks = []
             rings = []
 
@@ -652,10 +685,11 @@ def main(argv: list[str] | None = None):
                     max_rings=3,
                     digit_min_conf=args.digit_min_conf,
                 )
-                draw_rings(display_block, rings)
-                target_ids = [str(r.digit_id) if r.digit_id in (1, 2, 3) else "?" for r in rings]
-                ring_desc = f" [{', '.join(target_ids)}]" if target_ids else ""
-                status = f"Mode: RING (black){ring_desc} | Rings: {len(rings)}"
+                if show_cameras and display_block is not None:
+                    draw_rings(display_block, rings)
+                    target_ids = [str(r.digit_id) if r.digit_id in (1, 2, 3) else "?" for r in rings]
+                    ring_desc = f" [{', '.join(target_ids)}]" if target_ids else ""
+                    status = f"Mode: RING (black){ring_desc} | Rings: {len(rings)}"
             else:
                 # 彩色物块检测（若任务码已确认，传入颜色集合作为深蓝/天蓝强先验）
                 active_target_colors = (
@@ -673,31 +707,33 @@ def main(argv: list[str] | None = None):
                     min_aspect_ratio=args.block_min_aspect,
                 )
                 block_tracker.update(blocks, now=now)
-                draw_blocks(display_block, blocks)
-                status = f"Mode: BLOCK | Blocks: {len(blocks)}"
+                if show_cameras and display_block is not None:
+                    draw_blocks(display_block, blocks)
+                    status = f"Mode: BLOCK | Blocks: {len(blocks)}"
 
-            # 拼接底部状态栏（串口状态 + QR/广播/障碍物状态）
-            if sender and sender.link:
-                status += f" | Serial: {args.serial_port}"
-            elif not args.no_serial:
-                status += " | Serial: disconnected"
-            else:
-                status += " | Serial: off"
+            if show_cameras and display_block is not None:
+                # 拼接底部状态栏（串口状态 + QR/广播/障碍物状态）
+                if sender and sender.link:
+                    status += f" | Serial: {args.serial_port}"
+                elif not args.no_serial:
+                    status += " | Serial: disconnected"
+                else:
+                    status += " | Serial: off"
 
-            if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
-                status += f" | QR-Cam: OBSTACLE ({len(obstacles)})"
-            elif qr_active and not qr_confirmed:
-                status += f" | QR: scanning ({qr_match_count}/3)"
-            elif last_task_code.valid and now < qr_send_until:
-                remaining = qr_send_until - now
-                status += f" | TaskCode: broadcasting ({remaining:.1f}s left)"
-            elif last_task_code.valid:
-                status += f" | TaskCode: done ({last_task_code.raw})"
-            else:
-                status += " | QR: off"
+                if qr_active and qr_cam_mode == QR_CAM_MODE_OBSTACLE:
+                    status += f" | QR-Cam: OBSTACLE ({len(obstacles)})"
+                elif qr_active and not qr_confirmed:
+                    status += f" | QR: scanning ({qr_match_count}/3)"
+                elif last_task_code.valid and now < qr_send_until:
+                    remaining = qr_send_until - now
+                    status += f" | TaskCode: broadcasting ({remaining:.1f}s left)"
+                elif last_task_code.valid:
+                    status += f" | TaskCode: done ({last_task_code.raw})"
+                else:
+                    status += " | QR: off"
 
-            draw_status(display_block, status)
-            cv2.imshow(WIN_BLOCK, display_block)
+                draw_status(display_block, status)
+                cv2.imshow(WIN_BLOCK, display_block)
 
             # 刷新全屏任务与夹爪状态面板
             if task_display:
@@ -757,7 +793,11 @@ def main(argv: list[str] | None = None):
                         print("[Vision OBSTACLE] 0 obstacle(s): none")
                 last_send_time = now
 
-            # ── F. 键盘交互调试快捷键处理 ──────────────────────────────────────────
+            # ── F. 键盘交互调试快捷键处理（仅 GUI 开启时调用 OpenCV waitKey；无头模式短休眠降 CPU） ──
+            if not has_gui:
+                time.sleep(0.005)
+                continue
+
             key = cv2.waitKey(1) & 0xFF
             if key == 27:          # ESC 退出主循环
                 break
@@ -837,6 +877,12 @@ def main(argv: list[str] | None = None):
                     print(f"[Key] Display Fullscreen -> {task_display.fullscreen}")
     except KeyboardInterrupt:
         print("\nInterrupted by user (Ctrl+C).")
+    finally:
+        if prev_sigterm_handler is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm_handler)
+
+    if stop_requested:
+        print("\nReceived SIGTERM, shutting down gracefully...")
 
     # ── 9. 退出清理：关闭串口、停止摄像头线程并销毁所有 OpenCV 窗口 ────────────
     if sender:
@@ -846,5 +892,6 @@ def main(argv: list[str] | None = None):
     if cam_qr and qr_active:
         cam_qr.stop()
     cam_block.stop()
-    cv2.destroyAllWindows()
+    if has_gui:
+        cv2.destroyAllWindows()
     print("Exited.")

@@ -139,6 +139,7 @@ class TestScreenSerial(unittest.TestCase):
 
     def test_config_yaml_and_cli_override(self):
         cfg = load_yaml_file(ROOT_DIR / "config.yaml")
+        self.assertTrue(cfg["display"]["show_cameras"])
         self.assertTrue(cfg["display"]["no_display"])
         screen_cfg = ScreenSerialConfig.from_yaml_dict(cfg.get("screen_serial"))
         self.assertTrue(screen_cfg.enabled)
@@ -153,17 +154,23 @@ class TestScreenSerial(unittest.TestCase):
         self.assertEqual(screen_cfg.place_obj, "t2")
         self.assertEqual(screen_cfg.place_attr, "txt")
 
-        # Project default: UI display (TaskDisplay) off, serial screen on
+        # Project default: camera preview windows on, UI display (TaskDisplay) off, serial screen on
         project_parser = build_parser(yaml_cfg=cfg)
         project_args = project_parser.parse_args([])
+        self.assertTrue(project_args.show_cameras)
         self.assertTrue(project_args.no_display)
         self.assertFalse(project_args.no_screen)
+        self.assertFalse(project_parser.parse_args(["--no-show-cameras"]).show_cameras)
+        self.assertFalse(project_parser.parse_args(["--no-preview"]).show_cameras)
+        self.assertTrue(project_parser.parse_args(["--show-cameras"]).show_cameras)
+        self.assertTrue(project_parser.parse_args(["--preview"]).show_cameras)
         self.assertFalse(project_parser.parse_args(["--hdmi"]).no_display)
         self.assertFalse(project_parser.parse_args(["--display"]).no_display)
 
         custom_cfg = parse_yaml_text(
             """
             display:
+              show_cameras: false
               no_display: false
             screen_serial:
               enabled: false
@@ -173,12 +180,16 @@ class TestScreenSerial(unittest.TestCase):
         )
         parser = build_parser(yaml_cfg=custom_cfg)
         args_default = parser.parse_args([])
+        self.assertFalse(args_default.show_cameras)
         self.assertFalse(args_default.no_display)
         self.assertTrue(args_default.no_screen)
         self.assertEqual(args_default.screen_port, "/dev/ttyUSB2")
         self.assertEqual(args_default.screen_baudrate, 9600)
 
-        args_cli = parser.parse_args(["--no-display", "--screen-port", "/dev/ttyS4", "--screen-baudrate", "115200"])
+        args_cli = parser.parse_args(
+            ["--show-cameras", "--no-display", "--screen-port", "/dev/ttyS4", "--screen-baudrate", "115200"]
+        )
+        self.assertTrue(args_cli.show_cameras)
         self.assertTrue(args_cli.no_display)
         self.assertEqual(args_cli.screen_port, "/dev/ttyS4")
         self.assertEqual(args_cli.screen_baudrate, 115200)
@@ -237,6 +248,59 @@ class TestScreenSerial(unittest.TestCase):
         self.assertIn(encode_tjc_text("t4", "2", "utf-8"), written)
         self.assertIn(encode_tjc_text("t2", "1", "utf-8"), written)
         # Initial "--" + reset "--" after 0x06 qr_reset
+        self.assertGreaterEqual(written.count(encode_tjc_text("t0", "--", "utf-8")), 2)
+        self.assertFalse(fake_port.is_open)
+
+    def test_main_loop_no_show_cameras_headless_skips_gui_and_updates_serial_screen(self):
+        """Passing --no-show-cameras runs headlessly without OpenCV windows/waitKey and drives serial screen."""
+        import numpy as np
+
+        fake_port = FakeSerialPort("/dev/ttyS3", 115200)
+
+        def fake_screen_init(self, config=None, serial_factory=None):
+            self.config = config or ScreenSerialConfig()
+            self._serial_factory = lambda port, baudrate, timeout=0.1: fake_port
+            self._serial = None
+            self._lock = threading.Lock()
+            self._last_state = {}
+
+        fake_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        cam_mock = MagicMock()
+        cam_mock.start.return_value = True
+        cam_mock.read.return_value = (True, fake_frame)
+
+        sender_mock = MagicMock()
+        sender_mock.link = MagicMock()
+        sender_mock.poll_events.side_effect = [
+            SerialRxEvents(task_codes=["156+123+516+231"], pick_delta=2, place_delta=1),
+            SerialRxEvents(qr_reset=True),
+            KeyboardInterrupt(),
+        ]
+
+        qr_detector_mock = MagicMock()
+        qr_detector_mock.detectAndDecode.return_value = ([], None)
+
+        with patch("upper_machine.main.ThreadedCamera", return_value=cam_mock), \
+             patch("upper_machine.main.init_qr_detector", return_value=qr_detector_mock), \
+             patch("upper_machine.main.SerialSender", return_value=sender_mock), \
+             patch("upper_machine.main.DigitClassifier", return_value=MagicMock()), \
+             patch.object(ScreenSerialDisplay, "__init__", fake_screen_init), \
+             patch("upper_machine.main.time.sleep"), \
+             patch("upper_machine.main.cv2.namedWindow") as mock_named_win, \
+             patch("upper_machine.main.cv2.imshow") as mock_imshow, \
+             patch("upper_machine.main.cv2.destroyAllWindows") as mock_destroy, \
+             patch("upper_machine.main.cv2.waitKey") as mock_waitkey:
+            upper_main(["--no-show-cameras", "--screen-port", "/dev/ttyS3"])
+
+        mock_named_win.assert_not_called()
+        mock_imshow.assert_not_called()
+        mock_waitkey.assert_not_called()
+        mock_destroy.assert_not_called()
+
+        written = b"".join(fake_port.writes)
+        self.assertIn(encode_tjc_text("t0", "156+123+\r\n516+231", "utf-8"), written)
+        self.assertIn(encode_tjc_text("t4", "2", "utf-8"), written)
+        self.assertIn(encode_tjc_text("t2", "1", "utf-8"), written)
         self.assertGreaterEqual(written.count(encode_tjc_text("t0", "--", "utf-8")), 2)
         self.assertFalse(fake_port.is_open)
 
