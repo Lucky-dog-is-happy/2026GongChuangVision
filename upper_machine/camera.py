@@ -12,12 +12,28 @@
     ...     cam.stop()
 """
 
+import os
+import re
 import sys
 import threading
 import time
 
 import cv2
 import numpy as np
+
+
+def _resolve_v4l2_index(src: int | str) -> int | None:
+    """将整数索引或 `/dev/videoN`（含软链接）解析为 V4L2 后端所需的整数索引。"""
+    if isinstance(src, int):
+        return src
+    text = str(src).strip()
+    if text.isdigit():
+        return int(text)
+    resolved = os.path.realpath(text)
+    match = re.fullmatch(r"/dev/video(\d+)", resolved)
+    if match:
+        return int(match.group(1))
+    return None
 
 
 class ThreadedCamera:
@@ -52,11 +68,13 @@ class ThreadedCamera:
         self.thread: threading.Thread | None = None
 
     def _open_capture(self) -> cv2.VideoCapture:
-        """打开底层 VideoCapture（Linux 下对摄像头节点强制走 V4L2，先设 MJPG 再设分辨率与帧率）。"""
-        use_v4l2 = sys.platform.startswith("linux") and (
-            isinstance(self.src, int) or str(self.src).startswith("/dev/video")
+        """打开底层 VideoCapture（Linux 下对摄像头设备强制走 V4L2 整数索引，先设 MJPG 再设分辨率与帧率）。"""
+        v4l2_idx = _resolve_v4l2_index(self.src) if sys.platform.startswith("linux") else None
+        cap = (
+            cv2.VideoCapture(v4l2_idx, cv2.CAP_V4L2)
+            if v4l2_idx is not None
+            else cv2.VideoCapture(self.src)
         )
-        cap = cv2.VideoCapture(self.src, cv2.CAP_V4L2) if use_v4l2 else cv2.VideoCapture(self.src)
         if cap.isOpened():
             # 必须先切换 MJPG 再下发分辨率和帧率，避免设备停留在 YUYV 低帧率或被 FFMPEG 接管路径
             cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
