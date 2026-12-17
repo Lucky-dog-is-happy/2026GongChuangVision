@@ -12,6 +12,7 @@
     ...     cam.stop()
 """
 
+import sys
 import threading
 import time
 
@@ -22,24 +23,23 @@ import numpy as np
 class ThreadedCamera:
     """非阻塞多线程摄像头读取器，持续抓取并保存最新一帧图像。"""
 
-    def __init__(self, src: int | str, width: int = 640, height: int = 480):
-        """初始化摄像头设备对象并尝试设置分辨率。
+    def __init__(self, src: int | str, width: int = 640, height: int = 480, fps: int = 30):
+        """初始化摄像头设备对象并尝试设置分辨率与帧率。
 
         参数:
             src (int | str): 摄像头索引号（如 0）或设备节点路径（如 '/dev/video20'）。
             width (int): 期望采集图像宽度（像素），默认 640。
             height (int): 期望采集图像高度（像素），默认 480。
+            fps (int): 期望采集帧率（FPS），默认 30。
         """
         # src: 摄像头设备源（整数索引或设备路径）
         self.src = src
-        # width / height: 目标采集分辨率
+        # width / height / fps: 目标采集分辨率与帧率
         self.width = width
         self.height = height
+        self.fps = fps
         # cap: OpenCV VideoCapture 实例
-        self.cap = cv2.VideoCapture(src)
-        if self.cap.isOpened():
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        self.cap = self._open_capture()
         # lock: 保护最新帧缓存的线程互斥锁
         self.lock = threading.Lock()
         # frame: 最新采集到的 BGR 图像矩阵
@@ -51,6 +51,20 @@ class ThreadedCamera:
         # thread: 后台守护采集线程句柄
         self.thread: threading.Thread | None = None
 
+    def _open_capture(self) -> cv2.VideoCapture:
+        """打开底层 VideoCapture（Linux 下对摄像头节点强制走 V4L2，先设 MJPG 再设分辨率与帧率）。"""
+        use_v4l2 = sys.platform.startswith("linux") and (
+            isinstance(self.src, int) or str(self.src).startswith("/dev/video")
+        )
+        cap = cv2.VideoCapture(self.src, cv2.CAP_V4L2) if use_v4l2 else cv2.VideoCapture(self.src)
+        if cap.isOpened():
+            # 必须先切换 MJPG 再下发分辨率和帧率，避免设备停留在 YUYV 低帧率或被 FFMPEG 接管路径
+            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+            cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+            cap.set(cv2.CAP_PROP_FPS, self.fps)
+        return cap
+
     def start(self) -> bool:
         """开启摄像头（若初始化时未打开则重试一次）并启动后台采集线程。
 
@@ -58,10 +72,7 @@ class ThreadedCamera:
             bool: 摄像头成功打开且采集线程已启动返回 True，否则返回 False。
         """
         if not self.cap.isOpened():
-            self.cap = cv2.VideoCapture(self.src)
-            if self.cap.isOpened():
-                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+            self.cap = self._open_capture()
         if not self.cap.isOpened():
             return False
         self.running = True
