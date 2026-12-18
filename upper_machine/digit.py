@@ -73,7 +73,14 @@ def _render_digit_with_cv2(digit: int, size: int = 80) -> np.ndarray:
 
 
 # ── 从赛场高清靶标图提取的 32x32 黄金标准模板（位图打包为 128 字节十六进制串） ────
-# 对应标准无衬线竞赛印刷字体（Arial/Helvetica 风格），在模板池中权重最高。
+# 1) 衬线体（Times/宋体风格，实拍提取自 C43D7EB0CF / 2E23E10F12 / 3B1C236F90）
+SERIF_GOLDEN_TEMPLATES_HEX = {
+    1: "00000000000000000000000000004000000fe0000001e0000000c0000000c0000000c0000000c0000000c0000000c0000000c0000000c0000000c0000000c0000000c0000000c0000000c0000000c0000001c0000001c0000001c0000001c0000001c0000001c0000003c000003fe000000ff800000000000000000000000000",
+    2: "000000000000000000000000000180000007f00000181c0000100c0000300e000030060000380600003806000038060000000e0000000c0000000c000000180000003000000060000000c000000180000003000000060000000c00000018020000100200002002000060060000fffc0000fffc00000000000000000000000000",
+    3: "0000000000000000000000000003c000000ff00000181c0000300c0000300e0000380e0000380e0000000e0000000e0000000c0000001c00000030000003c000000070000000180000000c0000000e0000000e00000006000070060000f0060000f00e0000f00e0000600c0000301800000ff000000000000000000000000000",
+}
+
+# 2) 无衬线竞赛印刷字体（Arial/Helvetica 风格），保留兼容无衬线靶标
 GOLDEN_TEMPLATES_HEX = {
     1: "000000000000000000000000000018000000f8000003f8000007b800000e3800000038000000380000003800000038000000380000003800000038000000380000003800000038000000380000003800000038000000380000003800000038000000380000003800000038000000380000003800000000000000000000000000",
     2: "00000000000000000000000000000000001ff00000703c0000601e0000400e0000000e0000000e0000000e0000000e0000001e0000001e0000003c00000078000000f0000001f0000003c000000f8000001f0000003e0000003c0000007800000070000000700000007fff00007fff00007fff00000000000000000000000000",
@@ -126,25 +133,28 @@ def create_digit_templates(size: int = NORM_SIZE) -> dict[int, list[np.ndarray]]
     """
     templates: dict[int, list[np.ndarray]] = {1: [], 2: [], 3: []}
 
-    # Style 0: 赛场实拍黄金模板（解包 128 字节 bitmask 到 32x32 矩阵）
+    # Style 0: 赛场实拍衬线体 + 无衬线黄金模板（解包 128 字节 bitmask 到 32x32 矩阵）
     for digit in [1, 2, 3]:
-        hex_data = GOLDEN_TEMPLATES_HEX.get(digit)
-        if hex_data:
-            raw_bytes = bytes.fromhex(hex_data)
-            unpacked = np.unpackbits(np.frombuffer(raw_bytes, dtype=np.uint8)).reshape((32, 32))
-            golden_img = (unpacked * 255).astype(np.uint8)
-            templates[digit].append(golden_img)
+        for pool in (SERIF_GOLDEN_TEMPLATES_HEX, GOLDEN_TEMPLATES_HEX):
+            hex_data = pool.get(digit)
+            if hex_data:
+                raw_bytes = bytes.fromhex(hex_data)
+                unpacked = np.unpackbits(np.frombuffer(raw_bytes, dtype=np.uint8)).reshape((32, 32))
+                golden_img = (unpacked * 255).astype(np.uint8)
+                templates[digit].append(golden_img)
 
-    # Style 1: 查找系统 TrueType 字体并渲染裁切
+    # Style 1: 查找系统衬线/无衬线 TrueType 字体并渲染裁切
     font_candidates = [
+        "/usr/share/fonts/noto/NotoSerif-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
         "/usr/share/fonts/noto/NotoSans-Bold.ttf",
         "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ]
-    font_path = next((p for p in font_candidates if os.path.exists(p)), None)
+    font_paths = [p for p in font_candidates if os.path.exists(p)]
 
     for digit in [1, 2, 3]:
-        if font_path:
+        for font_path in font_paths[:2]:
             try:
                 font = ImageFont.truetype(font_path, 52)
                 img = Image.new("L", (80, 80), 0)
@@ -226,8 +236,26 @@ class DigitClassifier:
         elif aspect <= 1.35:
             s_final[1] *= 0.40
 
-        # 3. 中腰横梁跨度判别（Y 40%~60%）：
-        # 数字 3 拥有显著横向中梁（占宽 >=46%），数字 1 是竖直立柱（<38%）
+        # 3. 左侧双凹槽拓扑提前计算，防止细腰衬线体 3 被中腰宽度误判为立柱 1
+        norm_h, norm_w = norm.shape[:2]
+        left_xs = []
+        for y_idx in range(norm_h):
+            cols = np.where(norm[y_idx] > 100)[0]
+            left_xs.append(cols[0] / float(norm_w) if len(cols) > 0 else 1.0)
+
+        upper_strip = [left_xs[y] for y in range(int(norm_h * 0.22), int(norm_h * 0.42))]
+        mid_strip_l = [left_xs[y] for y in range(int(norm_h * 0.44), int(norm_h * 0.58))]
+        lower_strip = [left_xs[y] for y in range(int(norm_h * 0.62), int(norm_h * 0.80))]
+        up_indent = low_indent = 0.0
+        has_left_indents = False
+        if upper_strip and mid_strip_l and lower_strip:
+            min_mid = min(mid_strip_l)
+            up_indent = max(upper_strip) - min_mid
+            low_indent = max(lower_strip) - min_mid
+            has_left_indents = (up_indent >= 0.12 and low_indent >= 0.12)
+
+        # 4. 中腰横梁跨度判别（Y 40%~60%）：
+        # 数字 3 拥有横向中梁（无衬线体占宽 >=46%；衬线体仅约 34% 但具备左侧双凹槽）
         mid_strip = t[int(th * 0.40):int(th * 0.60), :]
         mid_spans = []
         for row in mid_strip:
@@ -239,25 +267,12 @@ class DigitClassifier:
         if max_mid_span >= 0.46:
             # 存在明显中间横梁：绝非数字 1，大幅压低 1 的得分
             s_final[1] *= 0.20
-        elif max_mid_span < 0.38 and aspect >= 1.60:
-            # 细长均匀立柱无中梁：绝非数字 3，大幅压低 3 的得分
+        elif max_mid_span < 0.38 and aspect >= 1.60 and not has_left_indents:
+            # 无中梁且无双凹槽的细长均匀立柱：绝非数字 3，大幅压低 3 的得分
             s_final[3] *= 0.20
 
-        # 4. 左侧双凹槽拓扑判别（数字 3 左侧上下各有一个深凹槽，数字 2 左下角为平直实心横底）
-        norm_h, norm_w = norm.shape[:2]
-        left_xs = []
-        for y_idx in range(norm_h):
-            cols = np.where(norm[y_idx] > 100)[0]
-            left_xs.append(cols[0] / float(norm_w) if len(cols) > 0 else 1.0)
-
-        upper_strip = [left_xs[y] for y in range(int(norm_h * 0.22), int(norm_h * 0.42))]
-        mid_strip_l = [left_xs[y] for y in range(int(norm_h * 0.44), int(norm_h * 0.58))]
-        lower_strip = [left_xs[y] for y in range(int(norm_h * 0.62), int(norm_h * 0.80))]
         if upper_strip and mid_strip_l and lower_strip:
-            min_mid = min(mid_strip_l)
-            up_indent = max(upper_strip) - min_mid
-            low_indent = max(lower_strip) - min_mid
-            if up_indent >= 0.12 and low_indent >= 0.12:
+            if has_left_indents:
                 # 确认上下双凹槽：显著提升 3，压低 2 与 1
                 s_final[3] *= 1.20
                 s_final[2] *= 0.70
@@ -410,6 +425,12 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
     if len(inner_pixels) == 0:
         return {1: 0.0, 2: 0.0, 3: 0.0}
 
+    # 0. 白纸低饱和度校验：真实地面环靶为中心白纸（S 中位数通常 10~35），排除高饱和彩色物块反光误入
+    hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    inner_s = hsv_roi[:, :, 1][circular_mask > 0]
+    if float(np.median(inner_s)) > 85.0:
+        return {1: 0.0, 2: 0.0, 3: 0.0}
+
     # 1. 核心灰度动态范围与对比度门限校验
     # 抬高摄像头后距离较远，细笔画受亚像素混叠影响 rng 会自然收缩至 40~55，结合标准差自适应放宽
     gray_rng = int(np.ptp(inner_pixels))
@@ -445,6 +466,7 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
     max_area = int(np.pi * (inner_r ** 2) * 0.45)
 
     candidates = []
+    frag_candidates = []
     for cnt in contours:
         area = cv2.contourArea(cnt)
         if area < min_area or area > max_area:
@@ -461,14 +483,17 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
             cnt_cy = by + bh / 2.0
 
         dist_to_center = np.hypot(cnt_cx - local_cx, cnt_cy - local_cy)
-        # 真实数字质心严格位于内圆核心区域内，小尺寸下预留离散化容差
-        if dist_to_center > max(6.0, inner_r * 0.50):
+        # 收集近心碎片点集，供衬线细笔画断笔时合并评估
+        if dist_to_center <= max(6.0, inner_r * 0.72):
+            frag_candidates.append(cnt)
+
+        # 真实数字质心位于内圆核心区域内，容许轻微斜视偏心
+        if dist_to_center > max(6.0, inner_r * 0.62):
             continue
 
         bx, by, bw, bh = cv2.boundingRect(cnt)
-        # 3. 直立宽高比校验: 数字 1/2/3 均为竖向直立字符 (H/W >= 1.10)，排除横向扁平噪点块
-        aspect = bh / max(1.0, float(bw))
-        if aspect < 1.10:
+        # 3. 主轴宽高比校验: 同时支持 0°/180° 与 ±90° 横躺朝向，排除接近方形的团块
+        if (max(bw, bh) / max(1.0, float(min(bw, bh)))) < 1.10:
             continue
 
         # 4. 实心度/凸包镂空校验: 数字 1/2/3 存在笔画弯折和凹陷镂空，solidity 必须在 0.20 ~ 0.70 之间，排除实心团块
@@ -488,8 +513,10 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
     cnt_largest = largest[0]
     crop_largest = deskew_and_crop(thresh, cnt_largest)
 
-    # 5. 笔画均匀度校验: 数字 1 是一根均匀立柱，顶部与底部笔画宽度比绝不超 2.0 (排除斜三角形/楔形阴影)
+    # 5. 纠偏后直立宽高比与笔画均匀度校验
     hc, wc = crop_largest.shape[:2]
+    if (hc / max(1.0, float(wc))) < 1.10:
+        return {1: 0.0, 2: 0.0, 3: 0.0}
     top_w = np.mean([np.count_nonzero(row) for row in crop_largest[:max(1, hc // 3)] if np.count_nonzero(row) > 0]) or 0.0
     bot_w = np.mean([np.count_nonzero(row) for row in crop_largest[2 * hc // 3:] if np.count_nonzero(row) > 0]) or 0.0
     taper_ratio = max(top_w, bot_w) / max(0.1, min(top_w, bot_w)) if (top_w > 0 and bot_w > 0) else 1.0
@@ -499,13 +526,16 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
         # 明显楔形梯形阴影，坚决惩罚 1
         best_scores[1] *= 0.15
 
-    # 若存在多个离散笔画碎片，合并点集再评估一次取较优结果
-    if len(candidates) > 1:
-        merged_pts = np.vstack([c[0] for c in candidates])
-        crop_merged = deskew_and_crop(thresh, merged_pts)
-        scores_merged = classifier.evaluate(crop_merged)
-        if max(scores_merged.values()) > max(best_scores.values()):
-            best_scores = scores_merged
+    # 若存在多个离散笔画碎片（包含断笔底座/弧段），合并点集再评估一次取较优结果
+    if len(frag_candidates) > 1:
+        merged_pts = np.vstack(frag_candidates)
+        _mbx, _mby, mbw, mbh = cv2.boundingRect(merged_pts)
+        if (max(mbw, mbh) / max(1.0, float(min(mbw, mbh)))) >= 1.10:
+            crop_merged = deskew_and_crop(thresh, merged_pts)
+            if (crop_merged.shape[0] / max(1.0, float(crop_merged.shape[1]))) >= 1.10:
+                scores_merged = classifier.evaluate(crop_merged)
+                if max(scores_merged.values()) > max(best_scores.values()):
+                    best_scores = scores_merged
 
     return best_scores
 

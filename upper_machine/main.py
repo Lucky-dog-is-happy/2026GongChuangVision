@@ -344,9 +344,9 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
     parser.add_argument("--block-min-fill", type=float, default=0.54)
     parser.add_argument("--block-min-aspect", type=float, default=0.60)
     parser.add_argument("--block-move-threshold", type=float, default=6.0,
-                        help="Displacement threshold (px) within time window to flag block as moved (default 6.0)")
-    parser.add_argument("--block-move-window", type=float, default=0.5,
-                        help="Fixed time window (seconds) for block motion detection (default 0.5)")
+                        help="Base pixel scale (px) for block arc motion & stop hysteresis (default 6.0)")
+    parser.add_argument("--block-move-window", type=float, default=0.9,
+                        help="Sliding time window (seconds) for block arc motion detection (default 0.9)")
 
     # ── 黑色圆环与数字检测参数 ──
     parser.add_argument("--ring-min-radius", type=int, default=25,
@@ -354,8 +354,8 @@ def build_parser(yaml_cfg: dict | None = None, config_path: Path | None = None) 
     parser.add_argument("--ring-max-radius", type=int, default=220)
     parser.add_argument("--ring-min-area", type=int, default=40,
                         help="Min black pixel count inside ring annulus (default 40, adaptive for small/elevated rings)")
-    parser.add_argument("--ring-param2", type=float, default=0.62,
-                        help="HoughCircles param2 (circle perfectness, 0~1, default 0.62, tolerant to perspective ellipse)")
+    parser.add_argument("--ring-param2", type=float, default=0.58,
+                        help="HoughCircles param2 (circle perfectness, 0~1, default 0.58, tolerant to perspective ellipse)")
     parser.add_argument("--digit-min-conf", type=float, default=0.55,
                         help="Min confidence threshold for digit recognition (default: 0.55)")
 

@@ -57,14 +57,14 @@ block:
   min_circularity: 0.55
   min_fill: 0.54
   min_aspect: 0.60
-  move_threshold_px: 6.0  # 固定时间窗内判定位置变化的位移阈值（像素）
-  move_window_sec: 0.5    # 固定时间窗长度（秒）
+  move_threshold_px: 6.0  # 固定时间窗内静止去抖与圆弧运动判定的基础像素尺度（像素）
+  move_window_sec: 0.9    # 圆弧运动检测滑窗长度（秒，适配 6~10 秒/圈转盘，过滤直线平移）
 
 ring:
   min_radius: 25
   max_radius: 220
   min_area: 40
-  param2: 0.62
+  param2: 0.58
   digit_min_conf: 0.55
 
 # 黑色圆柱障碍物实测参数 (基于 raw_images/digits_68..94 实拍标定)

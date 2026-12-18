@@ -21,8 +21,8 @@ import numpy as np
 
 from .config import (
     COLOR_HSV, COLOR_NAME_TO_ID, RING_HSV, RING_BAND_INNER,
-    BLUE_COMBINED_HSV, BLUE_BPI_THRESH, BLUE_BG_RATIO_THRESH, BLUE_MAX_GREEN_THRESH,
-    BLACK_VEHICLE_CUTOFF_Y, BLACK_CORE_V_MAX, BLACK_CORE_RATIO_MIN, BLACK_CORE_CHROMA_MAX,
+    BLUE_COMBINED_HSV, BLUE_CORE_HIGH_S_MIN, BLUE_BPI_THRESH, BLUE_BG_RATIO_THRESH, BLUE_MAX_GREEN_THRESH,
+    BLACK_VEHICLE_CUTOFF_Y, BLACK_BROAD_V_MAX, BLACK_CORE_V_MAX, BLACK_CORE_RATIO_MIN, BLACK_CORE_CHROMA_MAX,
     BLACK_MIN_ASPECT_RATIO, BLACK_MIN_FILL_RATIO, BLACK_MIN_SOLIDITY, BLACK_MIN_CIRC_APPROX,
     BlockInfo, RingInfo,
 )
@@ -118,11 +118,11 @@ def _classify_blue_block(
     mean_h, _mean_s, _mean_v = cv2.mean(hsv, mask=c_mask)[:3]
 
     # 1. 常规深蓝：绿通道极低 (G<=50) 或 蓝绿比极高 (B/G>=2.0) 或 色相纯正 (H>=113)
-    # 2. 强光过曝反光工况 (如 digits_17~19)：深蓝色相靠蓝 H>=107.5 且 R>=65
+    # 2. 强光过曝反光工况 (如 digits_17~19、1797577126050)：深蓝色相靠蓝 (H>=107.5, R>=65) 或 (H>=111.5, R>=52)
     bg_ratio = mean_b / (mean_g + 1e-5)
     if bg_ratio >= 2.0 or mean_g <= 50 or mean_h >= 113:
         return "blue", sample_bgr
-    if mean_h >= 107.5 and mean_r >= 65:
+    if (mean_h >= 107.5 and mean_r >= 65) or (mean_h >= 111.5 and mean_r >= 52):
         return "blue", sample_bgr
     return "sky-blue", sample_bgr
 
@@ -169,6 +169,75 @@ def _filter_standard_contours(
             continue
 
         accepted.append((cnt, cx, cy, r))
+    return accepted
+
+
+def _filter_blue_contours(
+    hsv: np.ndarray,
+    contours,
+    lower_hsv: np.ndarray,
+    upper_hsv: np.ndarray,
+    min_radius: int,
+    max_radius: int,
+    min_fill_ratio: float,
+    min_circularity: float,
+    min_aspect_ratio: float,
+    max_cy: float | None = 350,
+    kernel_size: tuple[int, int] = (5, 5),
+) -> list[tuple[np.ndarray, float, float, float]]:
+    """筛选蓝色系轮廓；若实心轮廓因边缘粘连泛蓝靶环导致圆度不足，则在 ROI 内提升饱和度下限重分割。"""
+    accepted: list[tuple[np.ndarray, float, float, float]] = []
+    min_area = np.pi * min_radius * min_radius
+    high_s = max(int(lower_hsv[1]), BLUE_CORE_HIGH_S_MIN)
+    can_split = int(lower_hsv[1]) < high_s <= int(upper_hsv[1])
+    high_lower = np.array([int(lower_hsv[0]), high_s, int(lower_hsv[2])], dtype=np.uint8)
+    high_upper = np.asarray(upper_hsv, dtype=np.uint8)
+
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < min_area:
+            continue
+        (cx, cy), r = cv2.minEnclosingCircle(cnt)
+        if r < min_radius or r > max_radius:
+            continue
+        if max_cy is not None and cy > max_cy:
+            continue
+
+        x, y, w, h = cv2.boundingRect(cnt)
+        if max(w, h) == 0:
+            continue
+        if (min(w, h) / max(w, h)) < min_aspect_ratio:
+            continue
+
+        circle_area = np.pi * (r ** 2)
+        if (area / circle_area if circle_area > 0 else 0) < min_fill_ratio:
+            continue
+
+        perimeter = cv2.arcLength(cnt, True)
+        if perimeter <= 0:
+            continue
+        circularity = (4 * np.pi * area) / (perimeter ** 2)
+        if circularity >= min_circularity:
+            accepted.append((cnt, cx, cy, r))
+            continue
+
+        if can_split:
+            roi_hsv = hsv[y:y + h, x:x + w]
+            roi_mask = get_mask(roi_hsv, high_lower, high_upper, kernel_size)
+            sub_cnts, _ = cv2.findContours(
+                roi_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=(x, y),
+            )
+            accepted.extend(
+                _filter_standard_contours(
+                    sub_cnts,
+                    min_radius=min_radius,
+                    max_radius=max_radius,
+                    min_fill_ratio=min_fill_ratio,
+                    min_circularity=min_circularity,
+                    min_aspect_ratio=min_aspect_ratio,
+                    max_cy=max_cy,
+                )
+            )
     return accepted
 
 
@@ -301,14 +370,18 @@ def extract_block_masks_with_hsv(
         )
     elif logic_mode == "blue":
         cy_limit = 350 if max_cy is None else max_cy
-        accepted = _filter_standard_contours(
+        accepted = _filter_blue_contours(
+            hsv,
             contours,
+            lower_arr,
+            upper_arr,
             min_radius=min_radius,
             max_radius=max_radius,
             min_fill_ratio=min_fill_ratio,
             min_circularity=min_circularity,
             min_aspect_ratio=min_aspect_ratio,
             max_cy=cy_limit,
+            kernel_size=kernel_size,
         )
     elif logic_mode == "standard":
         accepted = _filter_standard_contours(
@@ -391,11 +464,14 @@ def detect_blocks(hsv: np.ndarray,
             mask = cv2.bitwise_or(mask1, mask2)
             mask = clean_mask(mask)
         elif name == "blue":
-            # 蓝色系统一检测：合并覆盖天蓝与深蓝，避免分界处生硬切断轮廓
+            # 蓝色系统一检测：合并覆盖天蓝与深蓝，并在边缘粘连低饱和靶环时自适应高饱和重分割
             mask = get_mask(hsv, BLUE_COMBINED_HSV["lower"], BLUE_COMBINED_HSV["upper"])
             contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            accepted = _filter_standard_contours(
+            accepted = _filter_blue_contours(
+                hsv,
                 contours,
+                BLUE_COMBINED_HSV["lower"],
+                BLUE_COMBINED_HSV["upper"],
                 min_radius=min_radius,
                 max_radius=max_radius,
                 min_fill_ratio=min_fill_ratio,
@@ -419,15 +495,28 @@ def detect_blocks(hsv: np.ndarray,
             cutoff_y = int(BLACK_VEHICLE_CUTOFF_Y * hsv.shape[0] / 480.0)
             hsv_black = hsv.copy()
             hsv_black[cutoff_y:, :] = [0, 0, 255]
+
+            # 2. 主分割（V <= 58，防止与地面暗影粘连）+ 宽阈值补充（V <= BLACK_BROAD_V_MAX，挽救漫反射磨砂黑块）
             mask = cv2.inRange(hsv_black, cfg["lower"], cfg["upper"])
-
-            # 2. 形态学滤波：先 5x5 椭圆核 open 溶断细微粘连毛刺，再 5x5 close 填补空洞
             mask = clean_mask(mask, (5, 5))
-
             contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             accepted = _filter_black_contours(
                 hsv, contours, min_radius=min_radius, max_radius=max_radius, max_cy=350,
             )
+
+            if BLACK_BROAD_V_MAX > int(cfg["upper"][2]):
+                broad_lower = np.asarray(cfg["lower"], dtype=np.uint8)
+                broad_upper = np.array([int(cfg["upper"][0]), int(cfg["upper"][1]), BLACK_BROAD_V_MAX], dtype=np.uint8)
+                broad_mask = clean_mask(cv2.inRange(hsv_black, broad_lower, broad_upper), (5, 5))
+                broad_cnts, _ = cv2.findContours(broad_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                broad_acc = _filter_black_contours(
+                    hsv, broad_cnts, min_radius=min_radius, max_radius=max_radius, max_cy=350,
+                )
+                for item in broad_acc:
+                    _, bx, by, _ = item
+                    if not any((bx - ax) ** 2 + (by - ay) ** 2 <= 25 ** 2 for _, ax, ay, _ in accepted):
+                        accepted.append(item)
+
             color_id = COLOR_NAME_TO_ID.get("black", 5)
             for _cnt, cx, cy, r in accepted:
                 blocks.append(BlockInfo(
@@ -488,7 +577,7 @@ def dedup_concentric_circles(circles: list[tuple[int, int, int]],
 
 def detect_rings(frame: np.ndarray, hsv: np.ndarray,
                  min_radius: int, max_radius: int, min_color_area: int,
-                 param2: float = 0.62,
+                 param2: float = 0.58,
                  digit_classifier: DigitClassifier | None = None,
                  max_rings: int = 3,
                  digit_min_conf: float = 0.55) -> list[RingInfo]:
@@ -561,18 +650,23 @@ def detect_rings(frame: np.ndarray, hsv: np.ndarray,
     if not candidates:
         return []
 
-    # ── 3. 按半径降序截取前 max_rings 个候选环 ──
-    candidates.sort(key=lambda c: c[2], reverse=True)
-    selected = candidates[:max_rings]
-
-    # ── 4. 抽取环内数字得分并执行全局互斥匹配 ──
+    # ── 3. 先提取数字得分再按置信度/半径截取前 max_rings 个候选环，避免大伪圆挤掉真环 ──
     if digit_classifier is not None:
-        scores_list = [
-            extract_digit_scores_from_ring(frame, cx, cy, r, digit_classifier)
-            for cx, cy, r, _ in selected
+        scored_candidates = [
+            (cand, extract_digit_scores_from_ring(frame, cand[0], cand[1], cand[2], digit_classifier))
+            for cand in candidates
         ]
+        scored_candidates.sort(
+            key=lambda item: (max(item[1].values()), item[0][2]),
+            reverse=True,
+        )
+        top_items = scored_candidates[:max_rings]
+        selected = [item[0] for item in top_items]
+        scores_list = [item[1] for item in top_items]
         assigned_ids = match_rings_to_digits(scores_list, min_confidence=digit_min_conf)
     else:
+        candidates.sort(key=lambda c: c[2], reverse=True)
+        selected = candidates[:max_rings]
         assigned_ids = [5] * len(selected)
 
     # ── 5. 过滤仅保留成功识别出数字 1/2/3 的有效目标圆环 ──

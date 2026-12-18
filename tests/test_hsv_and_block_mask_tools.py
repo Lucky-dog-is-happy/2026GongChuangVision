@@ -153,6 +153,29 @@ class TestBlockMaskExtraction(unittest.TestCase):
         self.assertAlmostEqual(green_blk.cx, 540, delta=4)
         self.assertAlmostEqual(green_blk.cy, 130, delta=4)
 
+    def test_blue_block_with_ring_adhesion_recovered_via_high_s_split(self):
+        frame = np.full((480, 640, 3), 210, dtype=np.uint8)
+        # Low-saturation bluish-gray concentric rings & protruding ticks touching the blue block (S≈70, H≈110)
+        cv2.circle(frame, (305, 200), 82, (115, 85, 80), 4)
+        cv2.circle(frame, (305, 200), 70, (110, 80, 75), 6)
+        for angle_deg in range(0, 360, 15):
+            rad = np.deg2rad(angle_deg)
+            x1 = int(305 + 62 * np.cos(rad))
+            y1 = int(200 + 62 * np.sin(rad))
+            x2 = int(305 + 88 * np.cos(rad))
+            y2 = int(200 + 88 * np.sin(rad))
+            cv2.line(frame, (x1, y1), (x2, y2), (112, 82, 76), 5)
+        # High-saturation blue block core inside the ring
+        cv2.circle(frame, (305, 200), 60, (130, 22, 15), -1)
+
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        blocks = detect_blocks(hsv, frame=frame)
+        blue_blocks = [b for b in blocks if b.color == "blue"]
+        self.assertEqual(len(blue_blocks), 1)
+        self.assertAlmostEqual(blue_blocks[0].cx, 305, delta=3)
+        self.assertAlmostEqual(blue_blocks[0].cy, 200, delta=3)
+        self.assertAlmostEqual(blue_blocks[0].radius, 60, delta=5)
+
 
 class TestBlockMaskViewerCli(unittest.TestCase):
     def test_cli_headless_saves_two_binary_masks(self):

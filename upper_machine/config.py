@@ -85,6 +85,7 @@ COLOR_HSV = {
 
 # ── 黑色物块几何与核心区亮度校验参数 ──────────────────────────────────────────
 BLACK_VEHICLE_CUTOFF_Y = 320  # 480p 基准下底盘阴影截断 Y 坐标（大于该行像素不参与黑色提取）
+BLACK_BROAD_V_MAX = 72        # 磨砂黑色物块顶面漫反射补充提取的 V 上限（主阈值 58 未检出时回退使用）
 BLACK_CORE_V_MAX = 70         # 核心采样圆区平均亮度 V 上限（排除浅色反光干扰）
 BLACK_CORE_RATIO_MIN = 0.50   # 核心采样圆区内黑像素（V <= 70）最小占比，排除空心黑环
 BLACK_CORE_CHROMA_MAX = 22.0  # 核心区色度 (V*S/255 ≈ max(RGB)-min(RGB)) 上限，排除暗光下高饱和彩色物块（如暗绿）误判为黑
@@ -99,6 +100,7 @@ BLUE_COMBINED_HSV = {
     "lower": np.array([82, 45, 45]),
     "upper": np.array([130, 255, 255]),
 }
+BLUE_CORE_HIGH_S_MIN = 95     # 蓝色物块与低饱和灰蓝靶环/阴影粘连时，ROI 二次重分割的饱和度下限
 # 纯蓝偏向指数 (Blue Preference Index) 与二级判别阈值：
 # BPI = (B / (G + 1e-5)) * (1.0 - R / (B + 1e-5))
 BLUE_BPI_THRESH = 1.3         # 蓝偏向指数阈值
