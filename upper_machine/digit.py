@@ -298,11 +298,51 @@ class DigitClassifier:
 
         return {d: max(0.0, min(1.0, float(s))) for d, s in s_final.items()}
 
+    @staticmethod
+    def _rotate_binary_crop(crop: np.ndarray, angle: float) -> np.ndarray:
+        """围绕画布中心微旋二值字符图并重新紧致裁剪，用于兜底修正 minAreaRect 残余倾角。"""
+        h, w = crop.shape[:2]
+        pad = max(h, w)
+        canvas = np.zeros((h + 2 * pad, w + 2 * pad), dtype=np.uint8)
+        canvas[pad:pad + h, pad:pad + w] = crop
+        ch, cw = canvas.shape[:2]
+        M = cv2.getRotationMatrix2D((cw / 2.0, ch / 2.0), angle, 1.0)
+        rotated = cv2.warpAffine(canvas, M, (cw, ch), flags=cv2.INTER_NEAREST, borderValue=0)
+        ys, xs = np.where(rotated > 127)
+        if len(ys) == 0:
+            return crop
+        return rotated[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+
+    def _evaluate_orientations(self, crop: np.ndarray) -> tuple[dict[int, float], float]:
+        """在 4 种正交旋转 + 4 种镜像组合朝向下评估候选图，返回最高分字典及峰值。"""
+        rot90_cw = cv2.rotate(crop, cv2.ROTATE_90_CLOCKWISE)
+        orientations = [
+            crop,
+            cv2.rotate(crop, cv2.ROTATE_180),
+            rot90_cw,
+            cv2.rotate(crop, cv2.ROTATE_90_COUNTERCLOCKWISE),
+            cv2.flip(crop, 1),
+            cv2.flip(crop, 0),
+            cv2.flip(rot90_cw, 1),
+            cv2.flip(rot90_cw, 0),
+        ]
+
+        best_view_scores = {1: 0.0, 2: 0.0, 3: 0.0}
+        best_peak = -1.0
+        for view in orientations:
+            s = self._evaluate_single_view(view)
+            peak = max(s.values())
+            if peak > best_peak:
+                best_peak = peak
+                best_view_scores = s
+        return best_view_scores, best_peak
+
     def evaluate(self, binary_crop: np.ndarray) -> dict[int, float]:
         """对候选二值图进行 360° 多朝向与镜像评估，返回最高峰视角对应的各数字置信度。
 
         支持朝向:
-            0°、180°、顺时针 90°、逆时针 90° 及水平翻转（应对前向/对向机器人视角与镜像相机）。
+            0°、180°、顺/逆时针 90° 及完整水平/垂直/90°组合镜像；
+            若常规正交朝向处于临界低分区间 `[0.35, 0.65)`，追加 `±12°/±20°` 细粒度纠偏兜底。
 
         参数:
             binary_crop (np.ndarray): 纠偏裁剪后的二值字符图。
@@ -314,24 +354,18 @@ class DigitClassifier:
         if h < 8 or w < 3:
             return {1: 0.0, 2: 0.0, 3: 0.0}
 
-        orientations = [
-            binary_crop,
-            cv2.rotate(binary_crop, cv2.ROTATE_180),
-            cv2.rotate(binary_crop, cv2.ROTATE_90_CLOCKWISE),
-            cv2.rotate(binary_crop, cv2.ROTATE_90_COUNTERCLOCKWISE),
-            cv2.flip(binary_crop, 1),
-        ]
+        best_view_scores, best_peak = self._evaluate_orientations(binary_crop)
 
-        best_view_scores = {1: 0.0, 2: 0.0, 3: 0.0}
-        best_peak = -1.0
-
-        for view in orientations:
-            s = self._evaluate_single_view(view)
-            sorted_s = sorted(s.values(), reverse=True)
-            peak = sorted_s[0]
-            if peak > best_peak:
-                best_peak = peak
-                best_view_scores = s
+        # 仅对中等潜在候选触发细粒度微旋兜底，弥补 minAreaRect 受衬线/斜角牵引的残余倾角
+        if 0.35 <= best_peak < 0.65:
+            for delta_angle in (-12.0, 12.0, -20.0, 20.0):
+                tilted = self._rotate_binary_crop(binary_crop, delta_angle)
+                if tilted.shape[0] < 8 or tilted.shape[1] < 3:
+                    continue
+                s, peak = self._evaluate_orientations(tilted)
+                if peak > best_peak:
+                    best_peak = peak
+                    best_view_scores = s
 
         return best_view_scores
 
@@ -381,36 +415,18 @@ def deskew_and_crop(thresh: np.ndarray, cnt: np.ndarray) -> np.ndarray:
     return rotated[by:by + bh, bx:bx + bw]
 
 
-def extract_digit_scores_from_ring(frame: np.ndarray,
-                                    cx: int, cy: int, radius: int,
-                                    classifier: DigitClassifier,
-                                    inner_ratio: float = 0.42) -> dict[int, float]:
-    """从黑色圆环中心白色核心区提取并识别数字，返回对 1、2、3 的分类得分。
-
-    处理管线:
-        1. 严格截取 `inner_ratio * radius` 内圆区域，屏蔽内环黑线；
-        2. 检查核心区灰度动态范围与标准差，过滤纯白空环与均匀阴影；
-        3. 反色 Otsu 二值化并检查前景占比（4%~42%），小半径下附加水平闭运算保中梁；
-        4. 利用图像矩质心、直立高宽比、凸包镂空度与笔画锥度（防三角形楔形影）筛选候选轮廓；
-        5. 纠偏裁剪后调用 `classifier.evaluate()`（若多碎块则同时评估合并簇取较高分）。
-
-    参数:
-        frame (np.ndarray): 原始 BGR 图像。
-        cx, cy (int): 检出的圆环圆心坐标（像素）。
-        radius (int): 检出的圆环外半径（像素）。
-        classifier (DigitClassifier): 数字分类器实例。
-        inner_ratio (float): 核心检索区半径比例，默认 0.42。
-
-    返回值:
-        dict[int, float]: `{1: score1, 2: score2, 3: score3}` 置信度字典。
-    """
+def _extract_digit_scores_at_ratio(frame: np.ndarray,
+                                   cx: int, cy: int, radius: int,
+                                   classifier: DigitClassifier,
+                                   inner_ratio: float) -> tuple[dict[int, float], bool]:
+    """在指定核区比例下提取数字得分，并反馈主轮廓是否触及裁剪圆周边界。"""
     h_img, w_img = frame.shape[:2]
     inner_r = max(8, int(radius * inner_ratio))
 
     x1, y1 = max(0, cx - inner_r), max(0, cy - inner_r)
     x2, y2 = min(w_img, cx + inner_r), min(h_img, cy + inner_r)
     if x2 <= x1 or y2 <= y1:
-        return {1: 0.0, 2: 0.0, 3: 0.0}
+        return {1: 0.0, 2: 0.0, 3: 0.0}, False
 
     roi = frame[y1:y2, x1:x2]
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
@@ -423,32 +439,42 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
 
     inner_pixels = gray[circular_mask > 0]
     if len(inner_pixels) == 0:
-        return {1: 0.0, 2: 0.0, 3: 0.0}
+        return {1: 0.0, 2: 0.0, 3: 0.0}, False
 
     # 0. 白纸低饱和度校验：真实地面环靶为中心白纸（S 中位数通常 10~35），排除高饱和彩色物块反光误入
     hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     inner_s = hsv_roi[:, :, 1][circular_mask > 0]
     if float(np.median(inner_s)) > 85.0:
-        return {1: 0.0, 2: 0.0, 3: 0.0}
+        return {1: 0.0, 2: 0.0, 3: 0.0}, False
 
     # 1. 核心灰度动态范围与对比度门限校验
     # 抬高摄像头后距离较远，细笔画受亚像素混叠影响 rng 会自然收缩至 40~55，结合标准差自适应放宽
     gray_rng = int(np.ptp(inner_pixels))
     gray_std = float(np.std(inner_pixels))
     if gray_rng < 38 or (gray_rng < 52 and gray_std < 11.0) or gray_std < 9.0:
-        return {1: 0.0, 2: 0.0, 3: 0.0}
+        return {1: 0.0, 2: 0.0, 3: 0.0}, False
 
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)
     # 白底黑字：使用反相 Otsu 自适应二值化，输出白字黑底
     _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     thresh = cv2.bitwise_and(thresh, circular_mask)
 
-    # 2. 前景黑色像素占空比校验 (数字笔画在内圆占比通常在 4% ~ 42%，排除极碎杂点与大片阴影/环内壁)
+    # 2. 前景黑色像素占空比校验 (数字笔画在内圆占比通常在 2.5% ~ 42%，兼容外径偏大时的细瘦数字 1，同时排除极碎杂点与大片阴影/环内壁)
     fg_count = cv2.countNonZero(thresh)
     circle_area = cv2.countNonZero(circular_mask)
     fg_ratio = fg_count / max(1, circle_area)
-    if fg_ratio < 0.04 or fg_ratio > 0.42:
-        return {1: 0.0, 2: 0.0, 3: 0.0}
+    if fg_ratio < 0.025 or fg_ratio > 0.42:
+        return {1: 0.0, 2: 0.0, 3: 0.0}, False
+
+    # 2b. 白纸背景均匀度与黑白对比度校验：排除机械爪/阴影/地面杂物等非均匀高噪伪圆中心
+    bg_pixels = gray[(circular_mask > 0) & (thresh == 0)]
+    fg_pixels = gray[(circular_mask > 0) & (thresh > 0)]
+    if len(bg_pixels) == 0 or len(fg_pixels) == 0:
+        return {1: 0.0, 2: 0.0, 3: 0.0}, False
+    bg_std = float(np.std(bg_pixels))
+    bg_contrast = float(np.median(bg_pixels) - np.median(fg_pixels))
+    if bg_std > 18.0 or (bg_std / max(1.0, bg_contrast)) > 0.25:
+        return {1: 0.0, 2: 0.0, 3: 0.0}, False
 
     # 轻度闭运算连接细微断点，同时防止粘连边界
     kernel_close = cv2.getStructuringElement(cv2.MORPH_RECT, (2, 2))
@@ -460,7 +486,7 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
 
     contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
-        return {1: 0.0, 2: 0.0, 3: 0.0}
+        return {1: 0.0, 2: 0.0, 3: 0.0}, False
 
     min_area = max(8, int(np.pi * (inner_r ** 2) * 0.025))
     max_area = int(np.pi * (inner_r ** 2) * 0.45)
@@ -492,8 +518,9 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
             continue
 
         bx, by, bw, bh = cv2.boundingRect(cnt)
-        # 3. 主轴宽高比校验: 同时支持 0°/180° 与 ±90° 横躺朝向，排除接近方形的团块
-        if (max(bw, bh) / max(1.0, float(min(bw, bh)))) < 1.10:
+        (_, _), (rw, rh), _ = cv2.minAreaRect(cnt)
+        # 3. 旋转无关主轴宽高比校验: 使用最小外接旋转矩形，防止 30°/60° 斜置数字因轴对齐框接近正方形而被提前过滤
+        if (max(rw, rh) / max(1.0, float(min(rw, rh)))) < 1.10:
             continue
 
         # 4. 实心度/凸包镂空校验: 数字 1/2/3 存在笔画弯折和凹陷镂空，solidity 必须在 0.20 ~ 0.70 之间，排除实心团块
@@ -506,17 +533,21 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
         candidates.append((cnt, area, dist_to_center, bx, by, bw, bh))
 
     if not candidates:
-        return {1: 0.0, 2: 0.0, 3: 0.0}
+        return {1: 0.0, 2: 0.0, 3: 0.0}, False
 
     # 评估最大有效中心轮廓（先自动纠偏再分类）
     largest = max(candidates, key=lambda c: c[1])
     cnt_largest = largest[0]
+    pts = cnt_largest.reshape(-1, 2)
+    max_rim_dist = float(np.max(np.hypot(pts[:, 0] - local_cx, pts[:, 1] - local_cy)))
+    touched_rim = max_rim_dist >= (inner_r - 2.0)
+
     crop_largest = deskew_and_crop(thresh, cnt_largest)
 
     # 5. 纠偏后直立宽高比与笔画均匀度校验
     hc, wc = crop_largest.shape[:2]
     if (hc / max(1.0, float(wc))) < 1.10:
-        return {1: 0.0, 2: 0.0, 3: 0.0}
+        return {1: 0.0, 2: 0.0, 3: 0.0}, touched_rim
     top_w = np.mean([np.count_nonzero(row) for row in crop_largest[:max(1, hc // 3)] if np.count_nonzero(row) > 0]) or 0.0
     bot_w = np.mean([np.count_nonzero(row) for row in crop_largest[2 * hc // 3:] if np.count_nonzero(row) > 0]) or 0.0
     taper_ratio = max(top_w, bot_w) / max(0.1, min(top_w, bot_w)) if (top_w > 0 and bot_w > 0) else 1.0
@@ -529,14 +560,53 @@ def extract_digit_scores_from_ring(frame: np.ndarray,
     # 若存在多个离散笔画碎片（包含断笔底座/弧段），合并点集再评估一次取较优结果
     if len(frag_candidates) > 1:
         merged_pts = np.vstack(frag_candidates)
-        _mbx, _mby, mbw, mbh = cv2.boundingRect(merged_pts)
-        if (max(mbw, mbh) / max(1.0, float(min(mbw, mbh)))) >= 1.10:
+        (_, _), (mrw, mrh), _ = cv2.minAreaRect(merged_pts)
+        if (max(mrw, mrh) / max(1.0, float(min(mrw, mrh)))) >= 1.10:
             crop_merged = deskew_and_crop(thresh, merged_pts)
             if (crop_merged.shape[0] / max(1.0, float(crop_merged.shape[1]))) >= 1.10:
                 scores_merged = classifier.evaluate(crop_merged)
                 if max(scores_merged.values()) > max(best_scores.values()):
                     best_scores = scores_merged
 
+    return best_scores, touched_rim
+
+
+def extract_digit_scores_from_ring(frame: np.ndarray,
+                                    cx: int, cy: int, radius: int,
+                                    classifier: DigitClassifier,
+                                    inner_ratio: float = 0.42) -> dict[int, float]:
+    """从黑色圆环中心白色核心区提取并识别数字，返回对 1、2、3 的分类得分。
+
+    处理管线:
+        1. 严格截取 `inner_ratio * radius` 内圆区域，屏蔽内环黑线；
+        2. 若默认核区边界截断字符轮廓，自动以 `0.48` 核区比例补充评估，防止锁定中圈环时切掉 `2/3` 上下弯钩；
+        3. 检查核心区灰度动态范围与标准差，过滤纯白空环与均匀阴影；
+        4. 反色 Otsu 二值化、前景占空比与凸包镂空度筛选；
+        5. 纠偏裁剪后调用 `classifier.evaluate()`（若多碎块则同时评估合并簇取较高分）。
+
+    参数:
+        frame (np.ndarray): 原始 BGR 图像。
+        cx, cy (int): 检出的圆环圆心坐标（像素）。
+        radius (int): 检出的圆环外半径（像素）。
+        classifier (DigitClassifier): 数字分类器实例。
+        inner_ratio (float): 核心检索区半径比例，默认 0.42。
+
+    返回值:
+        dict[int, float]: `{1: score1, 2: score2, 3: score3}` 置信度字典。
+    """
+    best_scores, touched_rim = _extract_digit_scores_at_ratio(
+        frame, cx, cy, radius, classifier, inner_ratio
+    )
+    if touched_rim and inner_ratio < 0.48:
+        exp_scores, exp_touched = _extract_digit_scores_at_ratio(
+            frame, cx, cy, radius, classifier, 0.48
+        )
+        exp_best_digit = max(exp_scores, key=exp_scores.get)
+        # 仅当扩展核区后轮廓完全脱离边界，或明确挽救出更高分的 2/3 时采纳，防止触边黑环弧线误判为 1
+        if (not exp_touched and max(exp_scores.values()) >= 0.55) or (
+            exp_best_digit in (2, 3) and max(exp_scores.values()) > max(best_scores.values())
+        ):
+            best_scores = exp_scores
     return best_scores
 
 

@@ -614,18 +614,18 @@ def detect_rings(frame: np.ndarray, hsv: np.ndarray,
     if circles is None:
         return []
 
-    # 圆参数四舍五入并执行同心圆去重
+    # 圆参数四舍五入
     circles = np.round(circles.reshape((-1, 3))).astype(int)
-    dedup_tol = max(10, int(min_radius * 0.4))
-    circles = dedup_concentric_circles([(int(c[0]), int(c[1]), int(c[2])) for c in circles], tolerance=dedup_tol)
+    raw_circles = [(int(c[0]), int(c[1]), int(c[2])) for c in circles]
 
-    # ── 2. 构造黑色环带掩码（使用较柔和的 3x3 核以保护细环线条） ──
+    # ── 2. 构造黑色环带掩码（直接使用 inRange 保护远景 1~2px 细环线条，避免开运算抹除） ──
     black_cfg = RING_HSV["black"]
-    black_mask = get_mask(hsv, black_cfg["lower"], black_cfg["upper"], kernel_size=(3, 3))
+    black_mask = cv2.inRange(hsv, black_cfg["lower"], black_cfg["upper"])
 
     h, w = gray.shape
-    candidates: list[tuple[int, int, int, int]] = []  # (cx, cy, r, black_area)
-    for cx, cy, r in circles:
+    valid_circles: list[tuple[int, int, int]] = []
+    ba_map: dict[tuple[int, int, int], int] = {}
+    for cx, cy, r in raw_circles:
         x1, y1 = max(0, cx - r), max(0, cy - r)
         x2, y2 = min(w, cx + r), min(h, cy + r)
         if x2 <= x1 or y2 <= y1:
@@ -637,7 +637,8 @@ def detect_rings(frame: np.ndarray, hsv: np.ndarray,
         cv2.circle(band, (cx, cy), max(1, int(r * RING_BAND_INNER)), 0, -1)
         band_roi = band[y1:y2, x1:x2]
 
-        black_area = int(cv2.countNonZero(cv2.bitwise_and(black_mask[y1:y2, x1:x2], band_roi)))
+        black_roi = cv2.bitwise_and(black_mask[y1:y2, x1:x2], band_roi)
+        black_area = int(cv2.countNonZero(black_roi))
 
         # 自适应面积门限：细圆环像素数大致正比于周长 (~2*pi*r)，并受 min_color_area 封顶保护小圆环
         adaptive_threshold = max(15, int(2 * np.pi * r * 0.22))
@@ -645,12 +646,29 @@ def detect_rings(frame: np.ndarray, hsv: np.ndarray,
         if black_area < effective_min_area:
             continue
 
-        candidates.append((int(cx), int(cy), int(r), black_area))
+        # 圆周 12 扇区（每 30° 一格）黑环覆盖率校验：要求至少覆盖 8/12 扇区，过滤跨越空背景的超大伪圆
+        ys_b, xs_b = np.where(black_roi > 0)
+        angles_deg = (np.degrees(np.arctan2(ys_b - (cy - y1), xs_b - (cx - x1))) + 360.0) % 360.0
+        sector_counts = np.bincount((angles_deg // 30.0).astype(int), minlength=12)
+        if int(np.sum(sector_counts >= max(3, int(r * 0.08)))) < 8:
+            continue
 
-    if not candidates:
+        key = (int(cx), int(cy), int(r))
+        if key not in ba_map:
+            valid_circles.append(key)
+            ba_map[key] = black_area
+
+    if not valid_circles:
         return []
 
-    # ── 3. 先提取数字得分再按置信度/半径截取前 max_rings 个候选环，避免大伪圆挤掉真环 ──
+    # 先按环带黑像素过滤，再执行同心圆去重，避免无黑环的巨大伪圆吞并真实内环
+    dedup_tol = max(10, int(min_radius * 0.4))
+    deduped = dedup_concentric_circles(valid_circles, tolerance=dedup_tol)
+    candidates: list[tuple[int, int, int, int]] = [
+        (cx, cy, r, ba_map[(cx, cy, r)]) for cx, cy, r in deduped
+    ]
+
+    # ── 3. 先提取数字得分，再对偏移重叠圆执行去重并截取前 max_rings 个候选环 ──
     if digit_classifier is not None:
         scored_candidates = [
             (cand, extract_digit_scores_from_ring(frame, cand[0], cand[1], cand[2], digit_classifier))
@@ -660,9 +678,20 @@ def detect_rings(frame: np.ndarray, hsv: np.ndarray,
             key=lambda item: (max(item[1].values()), item[0][2]),
             reverse=True,
         )
-        top_items = scored_candidates[:max_rings]
-        selected = [item[0] for item in top_items]
-        scores_list = [item[1] for item in top_items]
+        # 抑制斜视椭圆产生的多心偏移重影圆（圆心间距小于较小区半径 65% 视为同一物理圆环）
+        nms_items = []
+        for item in scored_candidates:
+            cx, cy, r, _ = item[0]
+            if any(
+                (cx - kx) ** 2 + (cy - ky) ** 2 < max(dedup_tol, int(min(r, kr) * 0.65)) ** 2
+                for (kx, ky, kr, _), _ in nms_items
+            ):
+                continue
+            nms_items.append(item)
+            if len(nms_items) >= max_rings:
+                break
+        selected = [item[0] for item in nms_items]
+        scores_list = [item[1] for item in nms_items]
         assigned_ids = match_rings_to_digits(scores_list, min_confidence=digit_min_conf)
     else:
         candidates.sort(key=lambda c: c[2], reverse=True)

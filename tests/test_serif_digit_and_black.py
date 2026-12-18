@@ -132,6 +132,55 @@ class SerifDigitAndBlackBlockTests(unittest.TestCase):
         blks = detect_blocks(cv2.cvtColor(blue_frame, cv2.COLOR_BGR2HSV), frame=blue_frame)
         self.assertEqual([b.color for b in blks], ["blue"])
 
+    def test_oblique_30deg_step_rotations_and_mirror_flips(self):
+        # Synthetic 640x480 scene with rings 1, 2, 3 and one blank ring (must stay rejected)
+        frame = np.full((480, 640, 3), 235, dtype=np.uint8)
+        for digit, cx, cy in ((1, 130, 240), (2, 320, 240), (3, 510, 240)):
+            cv2.circle(frame, (cx, cy), 68, (20, 20, 20), 9)
+            tpl = cv2.resize(_unpack_template(SERIF_GOLDEN_TEMPLATES_HEX[digit], tight=False), (36, 36), interpolation=cv2.INTER_NEAREST)
+            frame[cy - 18:cy + 18, cx - 18:cx + 18][tpl > 127] = (15, 15, 15)
+        cv2.circle(frame, (320, 90), 55, (20, 20, 20), 8)  # Blank ring
+
+        for angle in (30, 60, 150, 240, 330):
+            M = cv2.getRotationMatrix2D((320.0, 240.0), angle, 1.0)
+            cos_a, sin_a = abs(M[0, 0]), abs(M[0, 1])
+            nw = int(round(480 * sin_a + 640 * cos_a))
+            nh = int(round(480 * cos_a + 640 * sin_a))
+            M[0, 2] += (nw / 2.0) - 320.0
+            M[1, 2] += (nh / 2.0) - 240.0
+            rot = cv2.warpAffine(frame, M, (nw, nh), flags=cv2.INTER_LINEAR, borderValue=(235, 235, 235))
+            rings = detect_rings(rot, cv2.cvtColor(rot, cv2.COLOR_BGR2HSV), 25, 220, 40, param2=0.58, digit_classifier=self.clf, max_rings=3, digit_min_conf=0.55)
+            self.assertEqual({r.digit_id for r in rings}, {1, 2, 3}, msg=f"angle={angle}")
+
+        for flip_code in (1, 0, -1):
+            flipped = cv2.flip(frame, flip_code)
+            rings = detect_rings(flipped, cv2.cvtColor(flipped, cv2.COLOR_BGR2HSV), 25, 220, 40, param2=0.58, digit_classifier=self.clf, max_rings=3, digit_min_conf=0.55)
+            self.assertEqual({r.digit_id for r in rings}, {1, 2, 3}, msg=f"flip={flip_code}")
+
+    def test_real_ring_photo_at_60deg_and_horizontal_flip(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(root, "raw_images", "1797577087335.jpg")
+        if not os.path.isfile(path):
+            self.skipTest(f"Sample missing: {path}")
+        img = cv2.imread(path)
+        h, w = img.shape[:2]
+        scale = 640.0 / max(h, w)
+        base = cv2.resize(img, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
+
+        bh, bw = base.shape[:2]
+        M = cv2.getRotationMatrix2D((bw / 2.0, bh / 2.0), 60, 1.0)
+        cos_a, sin_a = abs(M[0, 0]), abs(M[0, 1])
+        nw, nh = int(round(bh * sin_a + bw * cos_a)), int(round(bh * cos_a + bw * sin_a))
+        M[0, 2] += (nw / 2.0) - bw / 2.0
+        M[1, 2] += (nh / 2.0) - bh / 2.0
+        rot60 = cv2.warpAffine(base, M, (nw, nh), flags=cv2.INTER_LINEAR, borderValue=(220, 220, 220))
+        rings_60 = detect_rings(rot60, cv2.cvtColor(rot60, cv2.COLOR_BGR2HSV), 25, 220, 40, param2=0.58, digit_classifier=self.clf, max_rings=3, digit_min_conf=0.55)
+        self.assertEqual({r.digit_id for r in rings_60}, {2, 3})
+
+        flipped_h = cv2.flip(base, 1)
+        rings_fh = detect_rings(flipped_h, cv2.cvtColor(flipped_h, cv2.COLOR_BGR2HSV), 25, 220, 40, param2=0.58, digit_classifier=self.clf, max_rings=3, digit_min_conf=0.55)
+        self.assertEqual({r.digit_id for r in rings_fh}, {2, 3})
+
 
 if __name__ == "__main__":
     unittest.main()
