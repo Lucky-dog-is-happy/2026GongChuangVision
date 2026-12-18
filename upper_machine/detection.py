@@ -23,6 +23,7 @@ from .config import (
     COLOR_HSV, COLOR_NAME_TO_ID, RING_HSV, RING_BAND_INNER,
     BLUE_COMBINED_HSV, BLUE_CORE_HIGH_S_MIN, BLUE_BPI_THRESH, BLUE_BG_RATIO_THRESH, BLUE_MAX_GREEN_THRESH,
     BLACK_VEHICLE_CUTOFF_Y, BLACK_BROAD_V_MAX, BLACK_CORE_V_MAX, BLACK_CORE_RATIO_MIN, BLACK_CORE_CHROMA_MAX,
+    BLACK_GLARE_CORE_V_MAX, BLACK_GLARE_CORE_P50_MAX, BLACK_GLARE_BG_V_MIN, BLACK_GLARE_BG_RATIO_MAX,
     BLACK_MIN_ASPECT_RATIO, BLACK_MIN_FILL_RATIO, BLACK_MIN_SOLIDITY, BLACK_MIN_CIRC_APPROX,
     BlockInfo, RingInfo,
 )
@@ -110,20 +111,44 @@ def _classify_blue_block(
     c_mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
     cv2.circle(c_mask, (int(cx), int(cy)), max(4, int(r * 0.5)), 255, -1)
     if frame is not None:
-        mean_b, mean_g, mean_r = cv2.mean(frame, mask=c_mask)[:3]
+        bgr_src = frame
     else:
         if sample_bgr is None:
             sample_bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
-        mean_b, mean_g, mean_r = cv2.mean(sample_bgr, mask=c_mask)[:3]
-    mean_h, _mean_s, _mean_v = cv2.mean(hsv, mask=c_mask)[:3]
+        bgr_src = sample_bgr
 
-    # 1. 常规深蓝：绿通道极低 (G<=50) 或 蓝绿比极高 (B/G>=2.0) 或 色相纯正 (H>=113)
-    # 2. 强光过曝反光工况 (如 digits_17~19、1797577126050)：深蓝色相靠蓝 (H>=107.5, R>=65) 或 (H>=111.5, R>=52)
-    bg_ratio = mean_b / (mean_g + 1e-5)
-    if bg_ratio >= 2.0 or mean_g <= 50 or mean_h >= 113:
-        return "blue", sample_bgr
-    if (mean_h >= 107.5 and mean_r >= 65) or (mean_h >= 111.5 and mean_r >= 52):
-        return "blue", sample_bgr
+    ys, xs = np.where(c_mask > 0)
+    if len(xs) == 0:
+        return "sky-blue", sample_bgr
+
+    # 1. 全核心采样均值 + 去高光主体像素采样均值（排除亮白高光斑对 B/G 与 H 的稀释）
+    fb, fg, fr = bgr_src[ys, xs].mean(axis=0)
+    fh = hsv[ys, xs, 0].mean()
+    f_bg = fb / (fg + 1e-5)
+
+    ys_k, xs_k = ys, xs
+    if len(xs) >= 16:
+        s_vals = hsv[ys, xs, 1]
+        v_vals = hsv[ys, xs, 2]
+        s_thr = max(60.0, float(np.percentile(s_vals, 35)))
+        v_thr = float(np.percentile(v_vals, 80))
+        keep = (s_vals >= s_thr) & (v_vals <= v_thr)
+        if np.count_nonzero(keep) >= 12:
+            ys_k, xs_k = ys[keep], xs[keep]
+
+    mb, mg, mr = bgr_src[ys_k, xs_k].mean(axis=0)
+    mh = hsv[ys_k, xs_k, 0].mean()
+    m_bg = mb / (mg + 1e-5)
+
+    # 常规深蓝（G<=50 / B/G>=2.0 / H>=113）与强光过曝深蓝（H>=107.5,R>=65 或 H>=111.5,R>=52）
+    for mean_b, mean_g, mean_r, mean_h, bg_ratio in (
+        (mb, mg, mr, mh, m_bg),
+        (fb, fg, fr, fh, f_bg),
+    ):
+        if bg_ratio >= 2.0 or mean_g <= 50 or mean_h >= 113:
+            return "blue", sample_bgr
+        if (mean_h >= 107.5 and mean_r >= 65) or (mean_h >= 111.5 and mean_r >= 52):
+            return "blue", sample_bgr
     return "sky-blue", sample_bgr
 
 
@@ -273,7 +298,37 @@ def _filter_black_contours(
         if fill_ratio < BLACK_MIN_FILL_RATIO:
             continue
 
-        # 针对黑色边缘毛刺，利用多边形拟合后的周长评估圆度与凸包实心度
+        # 核心区实心度、相对背景暗度与中性黑校验（排除空心黑环、浅色底面及暗光高饱和彩色物块）
+        c_mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+        cv2.circle(c_mask, (int(cx), int(cy)), max(4, int(r * 0.5)), 255, -1)
+        core_pixels = hsv[:, :, 2][c_mask > 0]
+        if core_pixels.size == 0:
+            continue
+        mean_v = float(np.mean(core_pixels))
+        p50_v = float(np.median(core_pixels))
+        core_black_ratio = float(np.mean(core_pixels <= 75))
+        core_s = hsv[:, :, 1][c_mask > 0].astype(np.float32)
+        mean_chroma = float(np.mean(core_pixels.astype(np.float32) * core_s / 255.0))
+        if mean_chroma > BLACK_CORE_CHROMA_MAX:
+            continue
+
+        bg_mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
+        cv2.circle(bg_mask, (int(cx), int(cy)), max(8, int(r * 1.55)), 255, -1)
+        cv2.circle(bg_mask, (int(cx), int(cy)), max(6, int(r * 1.15)), 0, -1)
+        bg_pixels = hsv[:, :, 2][bg_mask > 0]
+        bg_v = float(np.median(bg_pixels)) if bg_pixels.size > 0 else 200.0
+
+        std_ok = (core_black_ratio >= BLACK_CORE_RATIO_MIN and mean_v <= BLACK_CORE_V_MAX)
+        rel_ok = (
+            mean_v <= BLACK_GLARE_CORE_V_MAX
+            and p50_v <= BLACK_GLARE_CORE_P50_MAX
+            and bg_v >= BLACK_GLARE_BG_V_MIN
+            and mean_v <= BLACK_GLARE_BG_RATIO_MAX * bg_v
+        )
+        if not (std_ok or rel_ok):
+            continue
+
+        # 针对黑色边缘毛刺与顶面高光凹陷，利用多边形拟合圆度、凸包实心度及抗反光紧凑度评估
         perim = cv2.arcLength(cnt, True)
         if perim <= 0:
             continue
@@ -285,23 +340,13 @@ def _filter_black_contours(
         hull_area = cv2.contourArea(hull)
         solidity = area / hull_area if hull_area > 0 else 0
 
-        if circ_approx < BLACK_MIN_CIRC_APPROX and solidity < BLACK_MIN_SOLIDITY:
-            continue
-
-        # 核心区实心度与中性黑校验（排除空心黑环、浅色底面及暗光高饱和彩色物块）
-        c_mask = np.zeros(hsv.shape[:2], dtype=np.uint8)
-        cv2.circle(c_mask, (int(cx), int(cy)), max(4, int(r * 0.5)), 255, -1)
-        mean_v = cv2.mean(hsv[:, :, 2], mask=c_mask)[0]
-        core_pixels = hsv[:, :, 2][c_mask > 0]
-        core_black_ratio = float(np.mean(core_pixels <= 70))
-        core_s = hsv[:, :, 1][c_mask > 0].astype(np.float32)
-        mean_chroma = float(np.mean(core_pixels.astype(np.float32) * core_s / 255.0))
-
-        if (
-            core_black_ratio < BLACK_CORE_RATIO_MIN
-            or mean_v > BLACK_CORE_V_MAX
-            or mean_chroma > BLACK_CORE_CHROMA_MAX
-        ):
+        glare_shape_ok = (
+            fill_ratio >= 0.54
+            and aspect_ratio >= 0.70
+            and rel_ok
+            and mean_v <= 0.55 * bg_v
+        )
+        if circ_approx < BLACK_MIN_CIRC_APPROX and solidity < BLACK_MIN_SOLIDITY and not glare_shape_ok:
             continue
 
         accepted.append((cnt, cx, cy, r))
@@ -429,7 +474,8 @@ def detect_blocks(hsv: np.ndarray,
                   max_radius: int = 150,
                   min_fill_ratio: float = 0.54,
                   min_circularity: float = 0.55,
-                  min_aspect_ratio: float = 0.60) -> list[BlockInfo]:
+                  min_aspect_ratio: float = 0.60,
+                  use_vehicle_cutoff: bool | None = None) -> list[BlockInfo]:
     """基于 HSV 阈值分割与轮廓几何特征检测画面中的彩色圆形物块。
 
     深蓝(3)与天蓝(6)消歧策略:
@@ -451,6 +497,9 @@ def detect_blocks(hsv: np.ndarray,
     """
     blocks = []         # 最终收集的物块检测结果列表
     sample_bgr = None   # 若未传入 frame，则惰性从 hsv 转回 BGR 供蓝色二级分类使用
+    # 横屏默认视为实车车载镜头（屏蔽底部车体/夹爪阴影），竖屏手机实拍图默认不裁切底部
+    vehicle_cutoff = (hsv.shape[1] >= hsv.shape[0]) if use_vehicle_cutoff is None else bool(use_vehicle_cutoff)
+    cy_limit = 350 if vehicle_cutoff else None
 
     # ── 遍历各颜色配置进行分割与几何筛选 ──
     for name, cfg in COLOR_HSV.items():
@@ -477,7 +526,7 @@ def detect_blocks(hsv: np.ndarray,
                 min_fill_ratio=min_fill_ratio,
                 min_circularity=min_circularity,
                 min_aspect_ratio=min_aspect_ratio,
-                max_cy=350,
+                max_cy=cy_limit,
             )
             for _cnt, cx, cy, r in accepted:
                 final_name, sample_bgr = _classify_blue_block(
@@ -491,26 +540,31 @@ def detect_blocks(hsv: np.ndarray,
             continue
         elif name == "black":
             # 黑色物块检测：
-            # 1. 物理屏蔽底盘前唇与阴影连通区 (y >= BLACK_VEHICLE_CUTOFF_Y 设为高亮白)
-            cutoff_y = int(BLACK_VEHICLE_CUTOFF_Y * hsv.shape[0] / 480.0)
+            # 1. 实车视角下屏蔽底盘前唇与阴影连通区 (y >= BLACK_VEHICLE_CUTOFF_Y 设为高亮白)
             hsv_black = hsv.copy()
-            hsv_black[cutoff_y:, :] = [0, 0, 255]
+            if vehicle_cutoff:
+                cutoff_y = int(BLACK_VEHICLE_CUTOFF_Y * hsv.shape[0] / 480.0)
+                hsv_black[cutoff_y:, :] = [0, 0, 255]
 
-            # 2. 主分割（V <= 58，防止与地面暗影粘连）+ 宽阈值补充（V <= BLACK_BROAD_V_MAX，挽救漫反射磨砂黑块）
+            # 2. 主分割（V <= 58，防止与地面暗影粘连）+ 宽阈值补充（V <= BLACK_BROAD_V_MAX 配合闭运算桥接反光缺口）
             mask = cv2.inRange(hsv_black, cfg["lower"], cfg["upper"])
             mask = clean_mask(mask, (5, 5))
             contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             accepted = _filter_black_contours(
-                hsv, contours, min_radius=min_radius, max_radius=max_radius, max_cy=350,
+                hsv, contours, min_radius=min_radius, max_radius=max_radius, max_cy=cy_limit,
             )
 
             if BLACK_BROAD_V_MAX > int(cfg["upper"][2]):
                 broad_lower = np.asarray(cfg["lower"], dtype=np.uint8)
                 broad_upper = np.array([int(cfg["upper"][0]), int(cfg["upper"][1]), BLACK_BROAD_V_MAX], dtype=np.uint8)
-                broad_mask = clean_mask(cv2.inRange(hsv_black, broad_lower, broad_upper), (5, 5))
+                broad_mask = cv2.inRange(hsv_black, broad_lower, broad_upper)
+                k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+                k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+                broad_mask = cv2.morphologyEx(broad_mask, cv2.MORPH_OPEN, k5, iterations=1)
+                broad_mask = cv2.morphologyEx(broad_mask, cv2.MORPH_CLOSE, k7, iterations=1)
                 broad_cnts, _ = cv2.findContours(broad_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 broad_acc = _filter_black_contours(
-                    hsv, broad_cnts, min_radius=min_radius, max_radius=max_radius, max_cy=350,
+                    hsv, broad_cnts, min_radius=min_radius, max_radius=max_radius, max_cy=cy_limit,
                 )
                 for item in broad_acc:
                     _, bx, by, _ = item

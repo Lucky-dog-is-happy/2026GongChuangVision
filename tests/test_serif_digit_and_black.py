@@ -181,6 +181,35 @@ class SerifDigitAndBlackBlockTests(unittest.TestCase):
         rings_fh = detect_rings(flipped_h, cv2.cvtColor(flipped_h, cv2.COLOR_BGR2HSV), 25, 220, 40, param2=0.58, digit_classifier=self.clf, max_rings=3, digit_min_conf=0.55)
         self.assertEqual({r.digit_id for r in rings_fh}, {2, 3})
 
+    def test_glared_black_block_recovered_while_hollow_ring_stays_rejected(self):
+        frame = np.full((480, 640, 3), 185, dtype=np.uint8)
+        # Black block with specular glare cap (V=95 in core, dark rim V=50)
+        cv2.circle(frame, (200, 200), 55, (50, 50, 50), -1)
+        cv2.circle(frame, (200, 185), 24, (95, 95, 95), -1)
+        # Hollow black ring (must still be rejected)
+        cv2.circle(frame, (460, 200), 50, (25, 25, 25), 9)
+
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        blocks = detect_blocks(hsv, frame=frame)
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0].color, "black")
+        self.assertAlmostEqual(blocks[0].cx, 200, delta=6)
+
+    def test_portrait_glared_black_and_skyblue_blocks_detected(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for fn in ("1797577114583.jpg", "1797577114588.jpg"):
+            path = os.path.join(root, "raw_images", fn)
+            if not os.path.isfile(path):
+                self.skipTest(f"Sample missing: {path}")
+            img = cv2.imread(path)
+            h, w = img.shape[:2]
+            scale = min(640.0 / w, 480.0 / h)
+            work = cv2.resize(img, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA)
+            blks = detect_blocks(cv2.cvtColor(work, cv2.COLOR_BGR2HSV), frame=work)
+            colors = [b.color for b in blks]
+            self.assertIn("black", colors, msg=fn)
+            self.assertEqual(colors.count("sky-blue"), 2, msg=fn)
+
 
 if __name__ == "__main__":
     unittest.main()

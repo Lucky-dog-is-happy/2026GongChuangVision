@@ -85,10 +85,14 @@ COLOR_HSV = {
 
 # ── 黑色物块几何与核心区亮度校验参数 ──────────────────────────────────────────
 BLACK_VEHICLE_CUTOFF_Y = 320  # 480p 基准下底盘阴影截断 Y 坐标（大于该行像素不参与黑色提取）
-BLACK_BROAD_V_MAX = 72        # 磨砂黑色物块顶面漫反射补充提取的 V 上限（主阈值 58 未检出时回退使用）
+BLACK_BROAD_V_MAX = 78        # 磨砂/反光黑色物块顶面漫反射补充提取的 V 上限（主阈值 58 未检出时回退使用）
 BLACK_CORE_V_MAX = 70         # 核心采样圆区平均亮度 V 上限（排除浅色反光干扰）
-BLACK_CORE_RATIO_MIN = 0.50   # 核心采样圆区内黑像素（V <= 70）最小占比，排除空心黑环
-BLACK_CORE_CHROMA_MAX = 22.0  # 核心区色度 (V*S/255 ≈ max(RGB)-min(RGB)) 上限，排除暗光下高饱和彩色物块（如暗绿）误判为黑
+BLACK_CORE_RATIO_MIN = 0.50   # 核心采样圆区内黑像素（V <= 75）最小占比，排除空心黑环
+BLACK_CORE_CHROMA_MAX = 25.0  # 核心区色度 (V*S/255 ≈ max(RGB)-min(RGB)) 上限，排除暗光下高饱和彩色物块（如暗绿）误判为黑
+BLACK_GLARE_CORE_V_MAX = 105.0   # 强反光工况下核心平均亮度上限（需同时满足相对周边背景暗度比）
+BLACK_GLARE_CORE_P50_MAX = 95.0  # 强反光工况下核心中位亮度上限
+BLACK_GLARE_BG_V_MIN = 110.0     # 启用相对背景亮度兜底时，周围局部背景最小中位亮度
+BLACK_GLARE_BG_RATIO_MAX = 0.62  # 强反光黑块核心均值 / 局部背景中位亮度上限（白底黑环约 1.0）
 BLACK_MIN_ASPECT_RATIO = 0.50 # 黑色轮廓最小外接矩形短长边比
 BLACK_MIN_FILL_RATIO = 0.48   # 轮廓面积 / 最小外接圆面积 最小填充度
 BLACK_MIN_SOLIDITY = 0.80     # 轮廓面积 / 凸包面积 最小实心度
