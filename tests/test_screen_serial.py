@@ -241,6 +241,14 @@ class TestScreenSerial(unittest.TestCase):
         self.assertIn("QR / Obstacle Camera (ESC=quit, o=qr/obs, m=block/ring)", shown_windows)
         self.assertIn("Block/Ring Camera (ESC=quit, m=toggle mode, p=print)", shown_windows)
         self.assertNotIn("Task & Gripper Status Monitor", shown_windows)
+        # Verify both camera windows render FPS in the top-left corner (y=5..32, x=8..130)
+        for win_name in (
+            "QR / Obstacle Camera (ESC=quit, o=qr/obs, m=block/ring)",
+            "Block/Ring Camera (ESC=quit, m=toggle mode, p=print)",
+        ):
+            frames = [call.args[1] for call in mock_imshow.call_args_list if call.args[0] == win_name]
+            self.assertTrue(frames)
+            self.assertGreater(int(np.count_nonzero(frames[-1][5:32, 8:130])), 20, msg=win_name)
         mock_destroy.assert_called_once()
 
         written = b"".join(fake_port.writes)
@@ -351,6 +359,29 @@ class TestScreenSerial(unittest.TestCase):
         self.assertIn(encode_tjc_text("t4", "1", "utf-8"), written)
         self.assertIn(encode_tjc_text("t2", "3", "utf-8"), written)
         self.assertFalse(fake_port.is_open)
+
+    def test_fps_counter_and_top_left_overlay_do_not_overlap_task_code(self):
+        """FpsCounter computes smooth FPS and draw_fps stays above draw_task_code text."""
+        import numpy as np
+        from upper_machine.config import TaskCode
+        from upper_machine.display import FpsCounter, draw_fps, draw_task_code
+
+        ticks = iter([10.0, 10.05, 10.10, 10.15])
+        counter = FpsCounter(window_size=10, clock=lambda: next(ticks))
+        self.assertEqual(counter.tick(), 0.0)
+        self.assertAlmostEqual(counter.tick(), 20.0, places=3)
+        self.assertAlmostEqual(counter.tick(), 20.0, places=3)
+        self.assertAlmostEqual(counter.tick(), 20.0, places=3)
+
+        canvas = np.zeros((480, 640, 3), dtype=np.uint8)
+        draw_fps(canvas, 29.8)
+        # Top-left FPS pixels live inside y=[5, 32], leaving y>=36 clear for draw_task_code
+        self.assertGreater(int(np.count_nonzero(canvas[5:32, 8:140])), 30)
+        self.assertEqual(int(np.count_nonzero(canvas[35:120, :])), 0)
+
+        tc_only = np.zeros((480, 640, 3), dtype=np.uint8)
+        draw_task_code(tc_only, TaskCode(raw="156+123+516+231", batch1_colors=[1, 5, 6], batch1_positions=[1, 2, 3], batch2_colors=[5, 1, 6], batch2_positions=[2, 3, 1], valid=True))
+        self.assertEqual(int(np.count_nonzero(tc_only[:32, :])), 0)
 
 
 if __name__ == "__main__":

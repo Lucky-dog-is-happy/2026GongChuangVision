@@ -59,7 +59,7 @@ from .camera import ThreadedCamera
 from .config import TaskCode
 from .detection import detect_blocks, detect_rings
 from .digit import DigitClassifier
-from .display import draw_blocks, draw_rings, draw_status, draw_task_code
+from .display import FpsCounter, draw_blocks, draw_fps, draw_rings, draw_status, draw_task_code
 from .obstacle import (
     ObstacleDetectorConfig,
     ObstacleInfo,
@@ -590,6 +590,8 @@ def main(argv: list[str] | None = None):
     last_send_time = 0.0          # 上次发送物块/圆环/障碍物结果的时间戳
     consecutive_block_fails = 0   # 块摄像头连续读帧失败计数器
     consecutive_qr_fails = 0      # QR 摄像头连续读帧失败计数器
+    qr_fps = FpsCounter()         # QR/障碍物摄像头显示帧率统计
+    block_fps = FpsCounter()      # 物块/圆环摄像头显示帧率统计
     qr_confirmed = False          # 二维码是否已确认（确认后停止识别但保持画面常显）
     rx_task_limiter = TaskRxLimiter(MAX_TASK_RX_PER_BOOT)  # 下位机 0x07 任务码限流锁
     rx_limit_warned = False       # 是否已打印过 0x07 配额耗尽警告
@@ -626,6 +628,7 @@ def main(argv: list[str] | None = None):
             print("[QR Reset] Cleared task code state (QR camera is disabled via --no-qr).")
             return
         if not qr_active:
+            qr_fps.reset()
             if show_cameras:
                 cv2.namedWindow(WIN_QR)
             qr_active = cam_qr.start()
@@ -733,6 +736,7 @@ def main(argv: list[str] | None = None):
                     time.sleep(0.005)
                 else:
                     consecutive_qr_fails = 0
+                    cur_qr_fps = qr_fps.tick()
                     if _is_obstacle_mode(qr_cam_mode):
                         active_prof = obs_profiles.get(qr_cam_mode, profile_1)
                         # 障碍物检测模式：按当前启动区选用对应的 IPM 投影与分区查找（有分区配置时最多保留前 2 个大目标）
@@ -787,6 +791,7 @@ def main(argv: list[str] | None = None):
                         if show_cameras and display_qr is not None:
                             draw_task_code(display_qr, last_task_code)
                     if show_cameras and display_qr is not None:
+                        draw_fps(display_qr, cur_qr_fps)
                         cv2.imshow(WIN_QR, display_qr)
 
             # ── C. 物料/圆环主摄像头读帧与视觉检测 ──────────────────────────────────
@@ -799,6 +804,7 @@ def main(argv: list[str] | None = None):
                 time.sleep(0.005)
                 continue
             consecutive_block_fails = 0
+            cur_block_fps = block_fps.tick()
 
             # 可选硬件安装方向翻转矫正
             if args.flip_h and args.flip_v:
@@ -874,6 +880,7 @@ def main(argv: list[str] | None = None):
                     status += " | QR: off"
 
                 draw_status(display_block, status)
+                draw_fps(display_block, cur_block_fps)
                 cv2.imshow(WIN_BLOCK, display_block)
 
             # 刷新全屏任务与夹爪状态面板

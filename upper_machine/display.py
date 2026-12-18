@@ -10,6 +10,10 @@
     >>> draw_status(canvas, "Mode: BLOCK | Blocks: 1")
 """
 
+from collections import deque
+import time
+from typing import Callable
+
 import cv2
 import numpy as np
 
@@ -76,7 +80,7 @@ def draw_task_code(display: np.ndarray, tc: TaskCode) -> None:
         display (np.ndarray): 待绘制的 BGR 图像（原地修改）。
         tc (TaskCode): 当前任务码解析结果对象。
     """
-    # ── 顶部主状态文字（有效绿色 / 非法红色 / 等待黄色） ──
+    # ── 顶部主状态文字（有效绿色 / 非法红色 / 等待黄色；下移避让左上角 FPS 展示区） ──
     if tc.valid:
         text = f"Task: {tc.raw}"
         color = (0, 255, 0)
@@ -86,7 +90,7 @@ def draw_task_code(display: np.ndarray, tc: TaskCode) -> None:
     else:
         text = "Waiting for QR code..."
         color = (0, 255, 255)
-    cv2.putText(display, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+    cv2.putText(display, text, (10, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
 
     # ── 若任务码有效，展开显示两批次对应的颜色名与目标环号 ──
     if tc.valid:
@@ -94,8 +98,38 @@ def draw_task_code(display: np.ndarray, tc: TaskCode) -> None:
         names2 = [COLOR_MAP.get(c, "?") for c in tc.batch2_colors]
         info1 = f"Batch1: {'/'.join(names1)} -> ring {'/'.join(map(str, tc.batch1_positions))}"
         info2 = f"Batch2: {'/'.join(names2)} -> ring {'/'.join(map(str, tc.batch2_positions))}"
-        cv2.putText(display, info1, (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-        cv2.putText(display, info2, (10, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        cv2.putText(display, info1, (10, 82), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+        cv2.putText(display, info2, (10, 106), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+
+
+class FpsCounter:
+    """基于滑动时间窗的轻量级摄像头处理帧率统计器。"""
+
+    def __init__(self, window_size: int = 20, clock: Callable[[], float] = time.perf_counter):
+        self._timestamps: deque[float] = deque(maxlen=max(2, int(window_size)))
+        self._clock = clock
+
+    def reset(self) -> None:
+        """清空历史时间戳记录。"""
+        self._timestamps.clear()
+
+    def tick(self) -> float:
+        """记录一帧处理完成时间并返回当前平滑 FPS（首帧返回 0.0）。"""
+        self._timestamps.append(self._clock())
+        if len(self._timestamps) < 2:
+            return 0.0
+        elapsed = self._timestamps[-1] - self._timestamps[0]
+        if elapsed <= 0:
+            return 0.0
+        return (len(self._timestamps) - 1) / elapsed
+
+
+def draw_fps(display: np.ndarray, fps: float) -> None:
+    """在摄像头画面左上角原地绘制带黑色描边的高对比度 FPS 帧率标签。"""
+    text = f"FPS: {fps:.1f}"
+    pos = (10, 24)
+    cv2.putText(display, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 3, cv2.LINE_AA)
+    cv2.putText(display, text, pos, cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2, cv2.LINE_AA)
 
 
 def draw_status(display: np.ndarray, status: str) -> None:
