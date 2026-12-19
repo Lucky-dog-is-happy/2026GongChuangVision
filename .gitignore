@@ -18,6 +18,8 @@ env/
 !docs/scripts_guide.pdf
 !docs/headless_deploy_guide.pdf
 !docs/serial_protocol_upper_lower.pdf
+!docs/附件2-1智能+工程创新赛道命题与运行.pdf
+!docs/附件2-2智能+工程创新赛道评分与规则.pdf
 *.doc
 *.tft
 
