@@ -3,7 +3,7 @@
 状态机流转说明
 ──────────────
 PHASE 1  二维码扫描阶段（qr_active=True 且 qr_cam_mode==QR_CAM_MODE_QR）
-  - QR 摄像头（默认由 config.yaml 指定）扫描任务码，连续 3 帧一致才确认；
+  - QR 摄像头（默认由 config.yaml 指定）扫描任务码，命中 1 次有效码即确认；
   - 块摄像头（默认 /dev/video0 或 config.yaml 指定）同步在 MODE_BLOCK 下检测物块；
   - 一旦 QR 确认（或收到下位机 0x07 任务码）：
       • 立即调用 `send_task_code()` 上报一次；
@@ -582,7 +582,7 @@ def main(argv: list[str] | None = None):
     pick_count = 0                # 当前抓取次数统计（独立于 HDMI 看板，供串口屏同步）
     place_count = 0               # 当前放置次数统计（独立于 HDMI 看板，供串口屏同步）
     qr_candidate = ""             # 连续帧防抖候选任务码文本
-    qr_match_count = 0            # 同一候选文本连续命中帧数（满 3 帧确认）
+    qr_match_count = 0            # 同一候选文本命中次数（满 1 次即确认）
     qr_send_until = 0.0           # 任务码串口广播截止时间戳（秒）
     last_qr_send_time = 0.0       # 上次广播任务码的时间戳（秒）
     task_code_sent = False        # 是否已至少发送过一次任务码
@@ -752,7 +752,7 @@ def main(argv: list[str] | None = None):
                             )
                             draw_status(display_qr, f"QR-Cam: {_qr_cam_mode_label(qr_cam_mode)} | {zone_summary}")
                     else:
-                        # 二维码识别模式：未确认且未被下位机 0x07 锁定时执行连续 3 帧一致防抖检测
+                        # 二维码识别模式：未确认且未被下位机 0x07 锁定时执行识别（命中 1 次有效码即确认）
                         obstacles = []
                         display_qr = frame_qr.copy() if show_cameras else None
                         if not qr_confirmed and not rx_task_limiter.active:
@@ -766,8 +766,8 @@ def main(argv: list[str] | None = None):
                                         else:
                                             qr_candidate = tc.raw
                                             qr_match_count = 1
-                                        print(f"[QR] Candidate: {tc.raw} ({qr_match_count}/3)")
-                                        if qr_match_count >= 3:
+                                        print(f"[QR] Candidate: {tc.raw} ({qr_match_count}/1)")
+                                        if qr_match_count >= 1:
                                             last_task_code = tc
                                             print(f"[QR] Confirmed: {tc.raw}. "
                                                   f"Will broadcast for {args.qr_send_duration}s (every {args.qr_send_interval}s).")
@@ -870,7 +870,7 @@ def main(argv: list[str] | None = None):
                 if qr_active and _is_obstacle_mode(qr_cam_mode):
                     status += f" | QR-Cam: {_qr_cam_mode_label(qr_cam_mode)} ({len(obstacles)})"
                 elif qr_active and not qr_confirmed:
-                    status += f" | QR: scanning ({qr_match_count}/3)"
+                    status += f" | QR: scanning ({qr_match_count}/1)"
                 elif last_task_code.valid and now < qr_send_until:
                     remaining = qr_send_until - now
                     status += f" | TaskCode: broadcasting ({remaining:.1f}s left)"
